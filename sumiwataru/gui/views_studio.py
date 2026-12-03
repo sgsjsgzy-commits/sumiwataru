@@ -605,10 +605,17 @@ class StudioView(QWidget):
     def _on_browse_workdir(self) -> None:
         dir_str = QFileDialog.getExistingDirectory(self, "选择工作目录", str(Path.cwd()))
         if dir_str:
+            candidate = WorkState(dir_str)
+            if self._source_path and self._chapters:
+                try:
+                    candidate.bind_source(self._source_path, self.chk_strip_ruby.isChecked())
+                except (OSError, ValueError) as exc:
+                    QMessageBox.warning(self, "工作目录与原书不匹配", str(exc))
+                    return
             self.workdir_edit.setText(dir_str)
             self._work_dir = Path(dir_str)
             if self._chapters:
-                self._state = WorkState(self._work_dir)
+                self._state = candidate
                 self._populate_chapter_table()
                 self.book_loaded.emit(
                     self._state,
@@ -649,6 +656,7 @@ class StudioView(QWidget):
 
         def task(_ctx: WorkerContext) -> dict[str, Any]:
             state = WorkState(work_dir)
+            state.bind_source(src_path, strip_ruby)
             chapters: list[ChapterDoc] = []
             if src_path.suffix.lower() == ".txt":
                 chapters = [c for c in parse_txt_book(src_path, work_dir=work_dir) if c.paragraphs]
@@ -656,7 +664,7 @@ class StudioView(QWidget):
                     c.index = i
                 meta = BookMetadata(title=src_path.stem, author="未知作者", language="ja")
             else:
-                extract_dir = work_dir / "epub_unpacked"
+                extract_dir = work_dir / "epub_preview"
                 unpack_epub(src_path, extract_dir)
                 opf_path, spine_items = get_spine_html_paths(extract_dir)
                 meta = get_book_metadata(opf_path, extract_dir)

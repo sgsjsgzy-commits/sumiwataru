@@ -236,6 +236,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional output .epub or .txt path.",
                 },
+                "allow_partial": {
+                    "type": "boolean",
+                    "description": "Export an unfinished preview with untranslated passages listed in the QA report.",
+                    "default": False,
+                },
             },
             "required": ["work_dir"],
         },
@@ -283,6 +288,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         "pack_translated_book": lambda args: agent_workflow.pack_translated_book(
             work_dir=args["work_dir"],
             output_path=args.get("output_path"),
+            allow_partial=args.get("allow_partial", False),
         ),
     }
     fn = handlers.get(name)

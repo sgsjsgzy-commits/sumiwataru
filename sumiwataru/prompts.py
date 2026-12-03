@@ -8,6 +8,29 @@ from .config import STYLE_PRESETS
 from .epub_io import ParagraphItem
 
 
+NARRATIVE_GUIDE = (
+    "沿着本段叙述者的视线写。辨清动作的施受、否定、推测和时间先后，"
+    "只交代此刻人物已经知道的事。原文刻意隐去的人名、动机与谜底也留给读者。\n"
+    "对白先听两人怎么称呼彼此，再定遣词。改口、敬语转随意、欲言又止都值得留下；"
+    "同一件信物或一句约定再出现时，照应前文的用字。\n"
+    "动作急时让动词先落地，迟疑处给停顿留位置。读一遍中文，删去原文无据的心理解释、"
+    "比喻和语气修饰。示例只供揣摩笔法。"
+)
+
+
+def paragraph_context(
+    paragraphs: list[ParagraphItem], cache: dict[str, dict[str, Any]],
+    start: int, limit: int, previous: list[tuple[str, str]],
+) -> tuple[list[str], list[str]]:
+    """Keep source and translation aligned, including across a chapter boundary."""
+    if limit <= 0:
+        return [], []
+    pairs = previous[-(limit - start):] if start < limit else []
+    for p in paragraphs[max(0, start - limit):start]:
+        pairs.append((p.text, (cache.get(p.pid) or {}).get("final") or "（此段暂无定稿）"))
+    return [jp for jp, _ in pairs], [zh for _, zh in pairs]
+
+
 def resolve_style_preset(style_cfg: dict[str, Any] | str | None = None) -> tuple[str, str, list[dict[str, str]]]:
     """Return (preset_name, formatted_principles, few_shot_examples), including custom_principles."""
     if isinstance(style_cfg, str):
@@ -39,7 +62,7 @@ def resolve_style_preset(style_cfg: dict[str, Any] | str | None = None) -> tuple
             if clean_extra:
                 lines.append(f"{len(lines) + 1}. {clean_extra}")
 
-    voice_guide = "\n".join(lines)
+    voice_guide = "\n".join([*lines, NARRATIVE_GUIDE])
     examples = list(chosen.get("few_shot_examples") or [])
     return name, voice_guide, examples
 
@@ -49,35 +72,24 @@ def split_text_for_extraction(
     window_chars: int = 14000,
     overlap_chars: int = 500,
 ) -> list[str]:
-    """Split a long chapter into overlapping text windows at line boundaries without blind truncation."""
+    """Split into bounded windows, preferring nearby paragraph ends and keeping the overlap."""
     text = chapter_text.strip()
-    if not text or len(text) <= window_chars:
-        return [text] if text else []
-
-    lines = text.splitlines()
-    windows: list[str] = []
-    cur_lines: list[str] = []
-    cur_len = 0
-
-    for line in lines:
-        line_len = len(line) + 1
-        if cur_lines and cur_len + line_len > window_chars:
-            windows.append("\n".join(cur_lines))
-            # Keep tail lines up to overlap_chars for continuity across boundaries
-            overlap_buf: list[str] = []
-            overlap_len = 0
-            for prev_line in reversed(cur_lines):
-                if overlap_len + len(prev_line) + 1 > overlap_chars and overlap_buf:
-                    break
-                overlap_buf.append(prev_line)
-                overlap_len += len(prev_line) + 1
-            cur_lines = list(reversed(overlap_buf))
-            cur_len = sum(len(x) + 1 for x in cur_lines)
-        cur_lines.append(line)
-        cur_len += line_len
-
-    if cur_lines:
-        windows.append("\n".join(cur_lines))
+    if window_chars <= 0:
+        raise ValueError("window_chars must be positive")
+    overlap = min(max(0, overlap_chars), window_chars - 1)
+    windows = []
+    start = 0
+    while start < len(text):
+        end = min(start + window_chars, len(text))
+        if end < len(text):
+            # A heading on its own is poor context when followed by a very long paragraph.
+            boundary = text.rfind("\n", start + max(overlap, window_chars // 2), end)
+            if boundary >= 0:
+                end = boundary + 1
+        windows.append(text[start:end])
+        if end == len(text):
+            break
+        start = end - overlap
     return windows
 
 
@@ -318,6 +330,8 @@ def build_polish_prompts(
     glossary_text: str,
     context_zh: list[str] | str,
     style_cfg: dict[str, Any] | str | None,
+    recent_summaries: str = "",
+    context_jp: list[str] | None = None,
 ) -> tuple[str, str]:
     """Build Pass 2 literary polish prompts (v4 compatible)."""
     preset_name, voice_guide, examples = resolve_style_preset(style_cfg)
@@ -342,6 +356,8 @@ def build_polish_prompts(
 {glossary_text or "（当前暂无已记录的角色或术语表）"}
 
 【前文衔接】
+{recent_summaries}
+{_format_context_lines(context_jp, "")}
 {context_block}
 
 【待打磨段落】
@@ -360,6 +376,12 @@ def build_critic_prompts(
     polished_map: dict[str, str],
     glossary_text: str,
     style_cfg: dict[str, Any] | str | None,
+    *,
+    recent_summaries: str = "",
+    context_jp: list[str] | None = None,
+    context_zh: list[str] | None = None,
+    review_pids: list[str] | None = None,
+    concerns: dict[str, list[str]] | None = None,
 ) -> tuple[str, str]:
     """Build Pass 2.5 faithfulness & drift critic prompts (v4 compatible)."""
     _, voice_guide, _ = resolve_style_preset(style_cfg)
@@ -381,6 +403,15 @@ def build_critic_prompts(
 
 {glossary_text or "（当前暂无已记录的角色或术语表）"}
 
+【已有故事线索】
+{recent_summaries or "（暂无）"}
+{_format_context_lines(context_jp, "")}
+{_format_context_lines(context_zh, "")}
+
+【允许修改的段落 ID】
+{", ".join(review_pids) if review_pids is not None else "本批全部段落"}
+{chr(10).join(f"{pid}　{'、'.join(reasons)}" for pid, reasons in (concerns or {}).items() if reasons)}
+
 【待终审段落】
 {chr(10).join(paired_lines)}
 
@@ -394,13 +425,13 @@ def build_critic_prompts(
     return system_prompt, user_prompt
 
 
-def build_chapter_summary_prompts(chapter_zh_text: str) -> tuple[str, str]:
-    """Build chapter summary prompts preserving head & tail context on very long chapters."""
-    text = chapter_zh_text.strip()
-    if len(text) > 16000:
-        sampled = text[:8000] + "\n\n……（中段略）……\n\n" + text[-7500:]
-    else:
-        sampled = text
-    system_prompt = "用 100 字左右简明概括本章核心事件、人物关系变化与结尾状态，供下一章衔接语境。"
-    user_prompt = f"请概括以下章节：\n\n{sampled}"
+def build_chapter_summary_prompts(chapter_zh_text: str, earlier_notes: str = "") -> tuple[str, str]:
+    """Update a chapter summary with the next source-ordered span of its translation."""
+    system_prompt = (
+        "为下一章的译者写一则简短交接。按时间先后记下本章确立的事件、称呼变化、物件归属、"
+        "尚未兑现的约定与眼下各人知情的范围。保留关键原话的措辞，悬而未决的事保持悬而未决。"
+        "把本章前段笔记一并收进 100 至 200 字的中文摘要。"
+    )
+    notes = f"【本章前段笔记】\n{earlier_notes}\n\n" if earlier_notes else ""
+    user_prompt = f"{notes}请概括以下章节：\n\n{chapter_zh_text.strip()}"
     return system_prompt, user_prompt

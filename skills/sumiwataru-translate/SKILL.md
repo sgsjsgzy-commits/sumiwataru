@@ -53,8 +53,8 @@ Loop until `get_next_translation_batch` returns `done: true` (`has_more: false`)
 1. **Fetch batch**: Call `get_next_translation_batch` (`batch_chunks: 1` or `2` depending on context size). Notice the payload already provides:
    - `paragraphs`: list of `{pid, text, tag_name, has_inline_markup}`
    - `glossary_text`: filtered locked character voice sheets and terms
-   - `recent_summaries`: rolling summaries from previous chapters
-   - `context_before_jp` / `context_before_zh`: last paragraphs for seamless continuity
+   - `recent_summaries` includes the three most recent available summaries and up to two earlier matches for returning characters or terms. Use the viewpoint character's knowledge at the time of the scene.
+   - `context_before_jp` / `context_before_zh` pair the preceding paragraphs in reading order, including the previous chapter's ending. Use them to resolve a speaker change, a change of address, or a recurring phrase.
    - `style`: active preset principles and few-shot examples
    - `expected_output_schema.required_pids` and `is_last_chunk_of_chapter`
 2. **Translate with quality and fidelity** (default **清澄灵气流 `lucid_grace`**):
@@ -66,10 +66,10 @@ Loop until `get_next_translation_batch` returns `done: true` (`has_more: false`)
    - Return a 1:1 mapping for **every** `pid` in `required_pids`. Never omit, merge, split, or rename any `pid`.
    - Enforce every locked `glossary_text` translation consistently.
    - Use Simplified Chinese curved quotes `“”` for dialogue, `‘’` for nested quotes inside dialogue, and `《》` for work titles outside dialogue. Do not leave Japanese `「」` or `『』` brackets.
-   - When `is_last_chunk_of_chapter` is `true`, pass a concise ~100-character Chinese `summary` covering key events, relationship shifts, and ending state.
+   - When `is_last_chunk_of_chapter` is `true`, pass a concise Chinese `summary` recording key events, changes of address, unresolved promises, and who holds a recurring object. Refresh the summary when revising a finished chapter.
 4. **Submit & self-audit QA**:
    - Call `submit_translation_batch` (or `agent submit` with `--translations-file`).
-   - Immediately inspect `qa_issue_count` and `qa_issues` in the response (checks residual Japanese kana, leftover `「」`/`『』`, unclosed `“”`, untranslated lines, and abnormal length ratios).
+   - Inspect `qa_issue_count` and `qa_issues`. Review possible glossary deviations, dialogue punctuation, changed durations, residual kana, untranslated lines, and abnormal length ratios against the Japanese.
    - If any flagged `pid` is an actual defect (e.g., untranslated kana, missing quote, wrong glossary term), immediately re-submit the corrected `{pid: fixed_text}` to overwrite that checkpoint cleanly.
 
 ### Step 4 — Final Status Verification & Pack Output
@@ -77,5 +77,5 @@ Loop until `get_next_translation_batch` returns `done: true` (`has_more: false`)
 2. Call `pack_translated_book` (or `agent pack -w <work_dir> [-o <output_path>]`).
    - Writes translations back while preserving inline `<img>`, `<svg>`, `<br>`, and `<em>` tags.
    - Converts vertical Japanese EPUB CSS/OPF (`writing-mode: vertical-rl`, `page-progression-direction="rtl"`) to clean horizontal Simplified Chinese (`horizontal-tb`, `ltr`, `zh-CN`), repacks with uncompressed `mimetype` first, or exports clean UTF-8 `.txt`.
-   - Generates `<work_dir>/qa_report.md`.
+   - Generates `<work_dir>/qa_report.md`. For an explicitly requested unfinished preview, use `allow_partial: true` (CLI `--allow-partial`). The report lists every untranslated paragraph.
 3. Report to the user: final `output_path`, `qa_report_path`, `qa_issue_count`, completion stats, and any official lore findings locked in `glossary.json`.
