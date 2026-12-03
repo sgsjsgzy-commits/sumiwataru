@@ -1,0 +1,536 @@
+"""澄渡 · Sumiwataru — Thread-safe persistent WorkState for glossary v2, chapter checkpoints, summaries, and lore cache."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _normalize_character_entry(jp_name: str, raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str):
+        return {
+            "zh_name": raw.strip() or jp_name,
+            "gender": "未知",
+            "first_person": "",
+            "speech_style": "",
+            "notes": "",
+            "source": "ai",
+            "confidence": "high",
+            "evidence_url": "",
+            "evidence_snippet": "",
+            "search_hint": "",
+            "locked": False,
+        }
+    info = dict(raw) if isinstance(raw, dict) else {}
+    return {
+        "zh_name": str(info.get("zh_name") or jp_name).strip(),
+        "gender": str(info.get("gender") or "未知").strip(),
+        "first_person": str(info.get("first_person") or "").strip(),
+        "speech_style": str(info.get("speech_style") or "").strip(),
+        "notes": str(info.get("notes") or "").strip(),
+        "source": str(info.get("source") or "ai").strip(),
+        "confidence": str(info.get("confidence") or "high").strip(),
+        "evidence_url": str(info.get("evidence_url") or "").strip(),
+        "evidence_snippet": str(info.get("evidence_snippet") or "").strip(),
+        "search_hint": str(info.get("search_hint") or "").strip(),
+        "locked": bool(info.get("locked", False)),
+    }
+
+
+def _normalize_term_entry(jp_term: str, raw: Any) -> dict[str, Any]:
+    # Auto-migrate legacy v4 string terms -> v2 structured term dicts
+    if isinstance(raw, str):
+        return {
+            "zh_name": raw.strip() or jp_term,
+            "category": "term",
+            "notes": "",
+            "source": "ai",
+            "confidence": "high",
+            "evidence_url": "",
+            "evidence_snippet": "",
+            "search_hint": "",
+            "locked": False,
+        }
+    info = dict(raw) if isinstance(raw, dict) else {}
+    return {
+        "zh_name": str(info.get("zh_name") or jp_term).strip(),
+        "category": str(info.get("category") or "term").strip(),
+        "notes": str(info.get("notes") or "").strip(),
+        "source": str(info.get("source") or "ai").strip(),
+        "confidence": str(info.get("confidence") or "high").strip(),
+        "evidence_url": str(info.get("evidence_url") or "").strip(),
+        "evidence_snippet": str(info.get("evidence_snippet") or "").strip(),
+        "search_hint": str(info.get("search_hint") or "").strip(),
+        "locked": bool(info.get("locked", False)),
+    }
+
+
+class WorkState:
+    """Thread-safe manager for glossary v2, chapter summaries, checkpoints, and lore cache."""
+
+    def __init__(self, work_dir: Path | str) -> None:
+        self._lock = threading.RLock()
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.glossary_path = self.work_dir / "glossary.json"
+        self.checkpoint_dir = self.work_dir / "checkpoints"
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        self.lore_cache_path = self.work_dir / "lore_cache.json"
+        self._chapter_order: list[str] = []
+        self.glossary: dict[str, Any] = self._load_glossary()
+        self._lore_cache: dict[str, Any] = self._load_lore_cache()
+
+    def _empty_glossary(self) -> dict[str, Any]:
+        return {
+            "schema_version": 2,
+            "book_meta": {
+                "title": "",
+                "author": "",
+                "language": "ja",
+                "zh_title": "",
+            },
+            "characters": {},
+            "terms": {},
+            "chapter_summaries": [],
+        }
+
+    def _load_glossary(self) -> dict[str, Any]:
+        with self._lock:
+            if not self.glossary_path.is_file():
+                return self._empty_glossary()
+            raw = json.loads(self.glossary_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return self._empty_glossary()
+
+            migrated = False
+            book_meta = raw.get("book_meta")
+            if not isinstance(book_meta, dict):
+                book_meta = {"title": "", "author": "", "language": "ja", "zh_title": ""}
+                migrated = True
+            else:
+                book_meta = {
+                    "title": str(book_meta.get("title") or ""),
+                    "author": str(book_meta.get("author") or ""),
+                    "language": str(book_meta.get("language") or "ja"),
+                    "zh_title": str(book_meta.get("zh_title") or ""),
+                }
+
+            chars: dict[str, dict[str, Any]] = {}
+            for jp_name, val in (raw.get("characters") or {}).items():
+                if not jp_name:
+                    continue
+                norm = _normalize_character_entry(jp_name, val)
+                if val != norm:
+                    migrated = True
+                chars[jp_name] = norm
+
+            terms: dict[str, dict[str, Any]] = {}
+            for jp_term, val in (raw.get("terms") or {}).items():
+                if not jp_term:
+                    continue
+                if isinstance(val, str):
+                    migrated = True
+                norm = _normalize_term_entry(jp_term, val)
+                if val != norm:
+                    migrated = True
+                terms[jp_term] = norm
+
+            summaries: list[dict[str, str]] = []
+            for item in raw.get("chapter_summaries") or []:
+                if isinstance(item, dict) and item.get("href"):
+                    summaries.append(
+                        {"href": str(item["href"]), "summary": str(item.get("summary") or "")}
+                    )
+
+            data = {
+                "schema_version": 2,
+                "book_meta": book_meta,
+                "characters": chars,
+                "terms": terms,
+                "chapter_summaries": summaries,
+            }
+            if raw.get("schema_version") != 2:
+                migrated = True
+            if migrated:
+                _atomic_write_json(self.glossary_path, data)
+            return data
+
+    def save_glossary(self) -> None:
+        with self._lock:
+            _atomic_write_json(self.glossary_path, self.glossary)
+
+    def set_book_meta(
+        self,
+        title: str | None = None,
+        author: str | None = None,
+        language: str | None = None,
+        zh_title: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            meta = self.glossary.setdefault("book_meta", {})
+            if title is not None:
+                meta["title"] = title
+            if author is not None:
+                meta["author"] = author
+            if language is not None:
+                meta["language"] = language
+            if zh_title is not None:
+                meta["zh_title"] = zh_title
+            self.save_glossary()
+            return dict(meta)
+
+    def set_chapter_order(self, hrefs: list[str]) -> None:
+        with self._lock:
+            self._chapter_order = list(hrefs)
+
+    def merge_extracted_glossary(self, extracted: dict[str, Any]) -> None:
+        """Merge extracted characters/terms without overwriting locked, user-edited, or official entries."""
+        if not isinstance(extracted, dict):
+            return
+        with self._lock:
+            existing_chars = self.glossary.setdefault("characters", {})
+            for jp_name, raw_info in (extracted.get("characters") or {}).items():
+                if not jp_name or not isinstance(raw_info, (dict, str)):
+                    continue
+                incoming = _normalize_character_entry(jp_name, raw_info)
+                if jp_name not in existing_chars:
+                    existing_chars[jp_name] = incoming
+                    continue
+
+                cur = existing_chars[jp_name]
+                if cur.get("locked") or cur.get("source") == "user":
+                    continue
+                # Never replace official_web or non-trivial existing zh_name with AI guess
+                if cur.get("source") != "official_web" and (not cur.get("zh_name") or cur.get("zh_name") == jp_name):
+                    if incoming.get("zh_name") and incoming["zh_name"] != jp_name:
+                        cur["zh_name"] = incoming["zh_name"]
+                for field in ("gender", "first_person", "speech_style", "notes", "search_hint"):
+                    if (not cur.get(field) or (field == "gender" and cur.get(field) == "未知")) and incoming.get(field):
+                        cur[field] = incoming[field]
+
+            existing_terms = self.glossary.setdefault("terms", {})
+            for jp_term, raw_info in (extracted.get("terms") or {}).items():
+                if not jp_term or not raw_info:
+                    continue
+                incoming = _normalize_term_entry(jp_term, raw_info)
+                if jp_term not in existing_terms:
+                    existing_terms[jp_term] = incoming
+                    continue
+
+                cur = existing_terms[jp_term]
+                if cur.get("locked") or cur.get("source") == "user":
+                    continue
+                if cur.get("source") != "official_web" and (not cur.get("zh_name") or cur.get("zh_name") == jp_term):
+                    if incoming.get("zh_name") and incoming["zh_name"] != jp_term:
+                        cur["zh_name"] = incoming["zh_name"]
+                for field in ("notes", "search_hint"):
+                    if not cur.get(field) and incoming.get(field):
+                        cur[field] = incoming[field]
+                if cur.get("category") in ("", "term") and incoming.get("category") not in ("", "term"):
+                    cur["category"] = incoming["category"]
+
+            self.save_glossary()
+
+    def upsert_character(
+        self,
+        jp_name: str,
+        data: dict[str, Any] | None = None,
+        *,
+        force: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Insert or update a character entry. Respects locked/user entries unless force or source=='user'."""
+        if not jp_name:
+            raise ValueError("jp_name must be non-empty")
+        updates: dict[str, Any] = {}
+        if isinstance(data, dict):
+            updates.update(data)
+        updates.update(kwargs)
+
+        with self._lock:
+            chars = self.glossary.setdefault("characters", {})
+            cur = chars.get(jp_name)
+            if cur is None:
+                entry = _normalize_character_entry(jp_name, updates)
+                chars[jp_name] = entry
+                self.save_glossary()
+                return dict(entry)
+
+            incoming_source = str(updates.get("source") or cur.get("source") or "ai")
+            is_user_action = incoming_source == "user" or "locked" in updates or force
+            if cur.get("locked") and not is_user_action:
+                return dict(cur)
+
+            for key in (
+                "zh_name",
+                "gender",
+                "first_person",
+                "speech_style",
+                "notes",
+                "source",
+                "confidence",
+                "evidence_url",
+                "evidence_snippet",
+                "search_hint",
+            ):
+                if key in updates and updates[key] is not None:
+                    cur[key] = str(updates[key]).strip()
+            if "locked" in updates:
+                cur["locked"] = bool(updates["locked"])
+            self.save_glossary()
+            return dict(cur)
+
+    def upsert_term(
+        self,
+        jp_term: str,
+        data: dict[str, Any] | str | None = None,
+        *,
+        force: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Insert or update a term entry. Respects locked/user entries unless force or source=='user'."""
+        if not jp_term:
+            raise ValueError("jp_term must be non-empty")
+        updates: dict[str, Any] = {}
+        if isinstance(data, str):
+            updates["zh_name"] = data
+        elif isinstance(data, dict):
+            updates.update(data)
+        updates.update(kwargs)
+
+        with self._lock:
+            terms = self.glossary.setdefault("terms", {})
+            cur = terms.get(jp_term)
+            if cur is None:
+                entry = _normalize_term_entry(jp_term, updates)
+                terms[jp_term] = entry
+                self.save_glossary()
+                return dict(entry)
+
+            incoming_source = str(updates.get("source") or cur.get("source") or "ai")
+            is_user_action = incoming_source == "user" or "locked" in updates or force
+            if cur.get("locked") and not is_user_action:
+                return dict(cur)
+
+            for key in (
+                "zh_name",
+                "category",
+                "notes",
+                "source",
+                "confidence",
+                "evidence_url",
+                "evidence_snippet",
+                "search_hint",
+            ):
+                if key in updates and updates[key] is not None:
+                    cur[key] = str(updates[key]).strip()
+            if "locked" in updates:
+                cur["locked"] = bool(updates["locked"])
+            self.save_glossary()
+            return dict(cur)
+
+    def get_uncertain_entries(
+        self,
+        include_characters: bool = True,
+        only_uncertain_terms: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return unlocked glossary entries needing official web lore verification."""
+        with self._lock:
+            results: list[dict[str, Any]] = []
+            if include_characters:
+                for jp_name, info in (self.glossary.get("characters") or {}).items():
+                    if info.get("locked") or info.get("source") in ("official_web", "user"):
+                        continue
+                    results.append(
+                        {
+                            "kind": "character",
+                            "jp_term": jp_name,
+                            "zh_name": info.get("zh_name", jp_name),
+                            "category": "character",
+                            "confidence": info.get("confidence", "uncertain"),
+                            "source": info.get("source", "ai"),
+                            "search_hint": info.get("search_hint", ""),
+                            "notes": info.get("notes", ""),
+                        }
+                    )
+
+            for jp_term, info in (self.glossary.get("terms") or {}).items():
+                if info.get("locked") or info.get("source") in ("official_web", "user"):
+                    continue
+                is_uncertain = (
+                    info.get("confidence") == "uncertain"
+                    or not info.get("zh_name")
+                    or info.get("zh_name") == jp_term
+                )
+                if only_uncertain_terms and not is_uncertain:
+                    continue
+                results.append(
+                    {
+                        "kind": "term",
+                        "jp_term": jp_term,
+                        "zh_name": info.get("zh_name", jp_term),
+                        "category": info.get("category", "term"),
+                        "confidence": info.get("confidence", "high"),
+                        "source": info.get("source", "ai"),
+                        "search_hint": info.get("search_hint", ""),
+                        "notes": info.get("notes", ""),
+                    }
+                )
+            return results
+
+    def record_chapter_summary(self, chapter_href: str, summary: str) -> None:
+        if not chapter_href or not summary:
+            return
+        with self._lock:
+            summaries = self.glossary.setdefault("chapter_summaries", [])
+            for item in summaries:
+                if item.get("href") == chapter_href:
+                    item["summary"] = summary.strip()
+                    self.save_glossary()
+                    return
+            summaries.append({"href": chapter_href, "summary": summary.strip()})
+            self.save_glossary()
+
+    def format_recent_summaries(self, limit: int = 3, up_to_href: str | None = None) -> str:
+        with self._lock:
+            summaries = list(self.glossary.get("chapter_summaries") or [])
+            if not summaries:
+                return "（本书开篇，暂无前章摘要）"
+
+            if up_to_href:
+                if self._chapter_order and up_to_href in self._chapter_order:
+                    cutoff_idx = self._chapter_order.index(up_to_href)
+                    allowed = set(self._chapter_order[:cutoff_idx])
+                    order_map = {h: i for i, h in enumerate(self._chapter_order)}
+                    filtered = [s for s in summaries if s.get("href") in allowed]
+                    filtered.sort(key=lambda s: order_map.get(s.get("href", ""), 999999))
+                    summaries = filtered
+                else:
+                    matched_pos = next(
+                        (i for i, s in enumerate(summaries) if s.get("href") == up_to_href),
+                        None,
+                    )
+                    if matched_pos is not None:
+                        summaries = summaries[:matched_pos]
+
+            if not summaries:
+                return "（本书开篇，暂无前章摘要）"
+            recent = summaries[-limit:]
+            return "\n".join(f"- [{s['href']}] {s['summary']}" for s in recent)
+
+    def format_glossary_for_prompt(self, filter_text: str | None = None) -> str:
+        with self._lock:
+            lines: list[str] = []
+            chars = self.glossary.get("characters") or {}
+            filtered_chars: list[tuple[str, dict[str, Any]]] = []
+            for jp_name, info in chars.items():
+                if filter_text is not None and jp_name not in filter_text:
+                    continue
+                filtered_chars.append((jp_name, info))
+
+            if filtered_chars:
+                lines.append("【角色设定、语气与称呼表】")
+                for jp_name, info in filtered_chars:
+                    parts = [f"{jp_name} -> {info.get('zh_name', jp_name)}"]
+                    if info.get("source") == "official_web" or info.get("locked"):
+                        tag = "官方/锁定" if info.get("source") == "official_web" and info.get("locked") else (
+                            "官方译名" if info.get("source") == "official_web" else "已锁定"
+                        )
+                        parts.append(f"[{tag}]")
+                    if info.get("gender") and info.get("gender") != "未知":
+                        parts.append(f"性别:{info['gender']}")
+                    if info.get("first_person"):
+                        parts.append(f"自称:{info['first_person']}")
+                    if info.get("speech_style"):
+                        parts.append(f"口吻:{info['speech_style']}")
+                    if info.get("notes"):
+                        parts.append(f"关系/称呼:{info['notes']}")
+                    lines.append("- " + " | ".join(parts))
+
+            terms = self.glossary.get("terms") or {}
+            filtered_terms: list[tuple[str, dict[str, Any]]] = []
+            for jp_term, info in terms.items():
+                if filter_text is not None and jp_term not in filter_text:
+                    continue
+                filtered_terms.append((jp_term, info))
+
+            if filtered_terms:
+                lines.append("\n【专有名词与术语表】")
+                for jp_term, info in filtered_terms:
+                    zh = info.get("zh_name", jp_term)
+                    cat = info.get("category", "term")
+                    extra: list[str] = []
+                    if cat and cat != "term":
+                        extra.append(cat)
+                    if info.get("source") == "official_web":
+                        extra.append("官方译名")
+                    elif info.get("locked"):
+                        extra.append("已锁定")
+                    if info.get("notes"):
+                        extra.append(info["notes"])
+                    suffix = f" ({', '.join(extra)})" if extra else ""
+                    lines.append(f"- {jp_term} -> {zh}{suffix}")
+
+            return "\n".join(lines) if lines else "（当前暂无匹配的角色或术语表）"
+
+    def _chapter_file(self, chapter_id: str) -> Path:
+        safe_name = chapter_id.replace("/", "__").replace("\\", "__")
+        return self.checkpoint_dir / f"{safe_name}.json"
+
+    def load_chapter_cache(self, chapter_id: str) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            path = self._chapter_file(chapter_id)
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            return {}
+
+    def save_chapter_cache(self, chapter_id: str, cache: dict[str, dict[str, Any]]) -> None:
+        with self._lock:
+            path = self._chapter_file(chapter_id)
+            _atomic_write_json(path, cache)
+
+    def _load_lore_cache(self) -> dict[str, Any]:
+        if self.lore_cache_path.is_file():
+            try:
+                data = json.loads(self.lore_cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (json.JSONDecodeError, OSError):
+                pass
+        return {}
+
+    def get_lore_cache(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            val = self._lore_cache.get(key)
+            return dict(val) if isinstance(val, dict) else None
+
+    def set_lore_cache(self, key: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            self._lore_cache[key] = dict(data)
+            _atomic_write_json(self.lore_cache_path, self._lore_cache)

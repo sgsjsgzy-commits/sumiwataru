@@ -1,0 +1,61 @@
+name: Build Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Sumiwataru.exe (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install runtime and packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Verify core and GUI smoke tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: |
+          if (Test-Path "tests") {
+            python -m unittest discover -s tests -p "test_*.py" -v
+          } else {
+            python -m py_compile gui_main.py translate_epub.py
+          }
+
+      - name: Build Sumiwataru.exe via PyInstaller
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build_exe.ps1 -PythonExe python -Clean
+
+      - name: Upload Sumiwataru.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sumiwataru-Windows-x64
+          path: dist/Sumiwataru.exe
+          if-no-files-found: error
+
+      - name: Attach Sumiwataru.exe to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Sumiwataru.exe
+          generate_release_notes: true

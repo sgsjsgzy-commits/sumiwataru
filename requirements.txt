@@ -1,0 +1,11 @@
+# 澄渡 · Sumiwataru — 核心运行依赖
+# 仅需 4 个核心第三方库；EPUB 解析基于纯 lxml，.env 解析基于纯标准库，无冗余重依赖。
+
+PyQt6>=6.7.0
+lxml>=5.1.0
+PyYAML>=6.0.1
+requests>=2.31.0
+
+# 可选（非必需）：
+# beautifulsoup4>=4.12.0   # 仅作极端畸形 HTML 备用回退
+# pyinstaller>=6.10.0      # 仅打包 Windows 独立 EXE 时需要

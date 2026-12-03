@@ -1,0 +1,123 @@
+# 澄渡 · Sumiwataru — 清澄灵气流日语轻小说 EPUB 翻译器默认配置
+
+pipeline:
+  # 模式：turbo（全书并发建档+官方设定检索+融合精译+质量门控终审）| precision（完整三阶精译）| fast（单阶极速）
+  mode: "turbo"
+  concurrency: 6
+  chunk_max_chars: 2200
+  context_window_paragraphs: 5
+  enable_glossary_extract: true
+  enable_web_lore_search: true
+  enable_polish: true
+  enable_critic: true
+  # 终审策略：targeted（质量门控精准触发）| all（全段复核）| off（关闭）
+  critic_mode: "targeted"
+  enable_chapter_summary: true
+  # 润色温度略提至 0.42，给精准选词与语感留出灵气空间；抽词与终审保持低温稳住原意
+  temperature_extract: 0.1
+  temperature_draft: 0.25
+  temperature_polish: 0.42
+  temperature_critic: 0.15
+  temperature_lore: 0.1
+  temperatures:
+    extract: 0.1
+    draft: 0.25
+    polish: 0.42
+    critic: 0.15
+    lore: 0.1
+  max_retries: 3
+
+epub:
+  strip_furigana: true
+  force_horizontal: true
+  bilingual: false
+  target_lang: "zh-CN"
+
+search:
+  enabled: true
+  timeout_sec: 6
+  proxy: ""
+  sources:
+    - "bangumi"
+    - "wikipedia"
+    - "moegirl"
+    - "bing"
+    - "ddg"
+  auto_lookup_uncertain: true
+
+punctuation:
+  convert_corner_brackets: true
+  double_corner_mode: "book_title"
+  monologue_paren_mode: "strip"
+  normalize_ellipsis_and_dash: true
+  strip_leading_fullwidth_space: true
+  fix_mixed_halfwidth_punct: true
+
+style:
+  active_preset: "lucid_grace"
+  custom_principles: ""
+
+  presets:
+    lucid_grace:
+      name: "清澄灵气流（严守原意 · 唯美有呼吸）"
+      description: "以极简正向心法引导译笔，在严守原文细节与伏笔的前提下，写出清澈、灵动、富有呼吸感的现代汉语文学质感。"
+      principles:
+        - "落笔见人见境：先在心里把画面、光影与微动作演活，再挑出最轻、最准、最有余韵的中文动词。"
+        - "顺着汉语呼吸：化开日语长定语，让短句与流水句自然衔接；主语融进动作与视线流转里，换人时再轻轻点出。"
+        - "听声辨人：让每句对白带着角色自己的年龄、体温与分寸，清脆鲜活，一听便知是谁开口。"
+        - "形活而神定：文笔比原稿更透亮灵动，但所有情绪浓度、细节与伏笔都稳稳扎在原文里。"
+      few_shot_examples:
+        - jp: "その瞳は揺れていたけれど、どこか切実な光を宿していた。"
+          zh: "目光虽有些摇晃，眼底却透着一点真切的光。"
+        - jp: "「返せって、一回くれたスキルを？ 随分と勝手な話だな。どんなスキルなんだ？」"
+          zh: "“送出去的技能还想讨回去？说得倒轻巧。先说说，究竟是什么技能？”"
+        - jp: "白い光が突然目の前を真っ白に染めたと思ったら、身体の感覚が全部無くなった。"
+          zh: "白光忽地漫过眼前，将一切染得雪白；转念之间，全身的知觉便轻轻落了空。"
+
+    crisp_modern:
+      name: "清爽现代流（自然白话 · 流畅干练）"
+      description: "贴近当代中文阅读习惯的自然白话风格，叙事干脆利落、句式简洁明快，适合校园日常、现代都市与快节奏冒险。"
+      principles:
+        - "直白而不浅薄：用最地道顺口的现代汉语传意，删去多余翻译腔介词与累赘修饰。"
+        - "节奏干净利落：短句推进动作与对话，关键转折稳稳落点，读起来一气呵成。"
+        - "对白贴合生活：口语自然、称谓合乎日常分寸，不端架子也不刻意堆砌网络热梗。"
+        - "忠实优先：专名、因果、数值与伏笔准确无误，不擅自增删原文信息。"
+      few_shot_examples:
+        - jp: "放課後の教室には、西日と黒板消しの匂いだけが残っていた。"
+          zh: "放学后的教室里，只剩下斜照进来的夕阳和黑板擦的气味。"
+        - jp: "「いや、それ普通に考えて無理があるだろ。せめて準備くらいさせろよ」"
+          zh: "“不是，正常想想这也不现实吧？好歹让我先做个准备啊。”"
+        - jp: "ポケットの中でスマホが震え、思わず足が止まった。"
+          zh: "口袋里的手机震了一下，我下意识停住了脚步。"
+
+    literary_cinematic:
+      name: "文学电影感（画面张力 · 细腻留白）"
+      description: "强化镜头感、环境光影与心理暗涌，以克制凝练的叙事节拍营造沉浸氛围，适合群像、悬疑、严肃奇幻与情感剧。"
+      principles:
+        - "以镜入文：保留原文的视线移动与景别切换，用冷峻或温润的意象承托情绪。"
+        - "留白与节拍：长短句错落成韵，该收束时戛然而止，让余味停在句尾之外。"
+        - "克制抒情：不滥用华丽形容词堆砌，把情感藏进动作停顿、呼吸与物体细节里。"
+        - "神形兼备：严密贴合原著的隐喻链与人物心理逻辑，绝不凭空拔高或改写立意。"
+      few_shot_examples:
+        - jp: "雨音だけが遠くなり、指先に残った冷たさばかりが妙に現実味を帯びていた。"
+          zh: "雨声渐渐退远，唯独指尖残留的凉意，显得格外真切。"
+        - jp: "「……忘れたわけじゃない。ただ、思い出す理由がなかっただけよ」"
+          zh: "“……我不是忘了。只是没有想起它的理由罢了。”"
+        - jp: "灰色の空の下、石畳を叩く靴音だけが規則正しく響いていた。"
+          zh: "铅灰色的天幕下，唯有一串鞋跟敲击石板路的声音，规律地回荡着。"
+
+    snappy_banter:
+      name: "轻快吐槽流（鲜活节奏 · 喜剧张力）"
+      description: "放大漫才式对话接梗、心理吐槽与反差节奏，语气灵动鲜活、包袱抖得干脆，适合恋爱喜剧与轻松异世界日常。"
+      principles:
+        - "接梗要脆：把日语里的停顿、转折与内心吐槽化为利落干脆的中文语序，笑点不拖泥带水。"
+        - "人设反差感：装傻的一本正经、吐槽的快人快语，全靠语气词与句尾分寸立住。"
+        - "鲜活不油腻：保持青春轻快的空气感，只用自然口语制造喜剧效果，避免生硬烂梗。"
+        - "收放有度：闹腾过后切回正经桥段时能稳稳收住情绪，不破坏原文该有的心动或温情。"
+      few_shot_examples:
+        - jp: "「ちょっと待て、今のボケは流せない。誰かツッコミの免許持ってる奴いないのか！」"
+          zh: "“等一下，刚才那个槽我可没法装作没听见啊！谁有吐槽执照的快过来管管！”"
+        - jp: "いや、顔は国宝級に整ってるのに、言動が全部台無しなんだよなこの人。"
+          zh: "不是，这人明明长了张国宝级的脸，怎么一开口就把气质全毁干净了啊。"
+        - jp: "「べ、別にアンタのために焼いたんじゃないんだからね！ 余っただけだから！」"
+          zh: "“我、我才不是特意为你烤的呢！只是刚好做多了而已！”"

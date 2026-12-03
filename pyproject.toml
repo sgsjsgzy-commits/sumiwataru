@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sumiwataru"
+version = "1.0.0"
+description = "澄渡 · Sumiwataru — 清澄灵气流日语轻小说 EPUB 翻译器，支持个人 API 桌面端与免 API Key 订阅智能体 MCP 工作流"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Sumiwataru Contributors" },
+]
+keywords = [
+  "sumiwataru",
+  "light-novel",
+  "epub",
+  "translator",
+  "japanese",
+  "chinese",
+  "pyqt6",
+  "mcp",
+  "ai-agent",
+]
+dependencies = [
+  "lxml>=5.1.0",
+  "PyYAML>=6.0.1",
+  "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+gui = [
+  "PyQt6>=6.7.0",
+]
+build = [
+  "PyQt6>=6.7.0",
+  "pyinstaller>=6.10.0",
+]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+sumiwataru-mcp = "sumiwataru.mcp_server:main"
+
+[project.gui-scripts]
+sumiwataru-gui = "sumiwataru.gui.app:run_gui"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sumiwataru*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
