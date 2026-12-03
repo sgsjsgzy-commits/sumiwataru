@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 SERVER_NAME = "sumiwataru"
 SERVER_TITLE = "澄渡 · Sumiwataru"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.0.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 

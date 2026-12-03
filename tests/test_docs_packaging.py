@@ -12,8 +12,9 @@ from pathlib import Path
 import yaml
 
 import translate_epub
+import sumiwataru
 from sumiwataru.config import PROVIDER_PRESETS, STYLE_PRESETS, load_env_file
-from sumiwataru.mcp_server import TOOLS_SPEC
+from sumiwataru.mcp_server import SERVER_VERSION, TOOLS_SPEC
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -25,9 +26,9 @@ class TestDocsAndPackaging(unittest.TestCase):
             REPO_ROOT / ".claude" / "skills" / "sumiwataru-translate" / "SKILL.md",
             REPO_ROOT / ".agents" / "skills" / "sumiwataru-translate" / "SKILL.md",
         ]
-        contents = [p.read_bytes() for p in skill_paths]
         for p in skill_paths:
             self.assertTrue(p.is_file(), f"Missing skill file: {p}")
+        contents = [p.read_bytes().decode("utf-8").replace("\r\n", "\n") for p in skill_paths]
         self.assertEqual(contents[0], contents[1])
         self.assertEqual(contents[0], contents[2])
 
@@ -39,7 +40,7 @@ class TestDocsAndPackaging(unittest.TestCase):
         ):
             self.assertFalse(legacy_dir.exists(), f"Legacy skill dir should be removed: {legacy_dir}")
 
-        text = contents[0].decode("utf-8")
+        text = contents[0]
         self.assertTrue(text.startswith("---\n"))
         self.assertIn("name: sumiwataru-translate", text)
         self.assertIn("sumiwataru.mcp_server", text)
@@ -129,13 +130,19 @@ class TestDocsAndPackaging(unittest.TestCase):
         req_path = REPO_ROOT / "requirements.txt"
         env_ex_path = REPO_ROOT / ".env.example"
         gi_path = REPO_ROOT / ".gitignore"
+        ga_path = REPO_ROOT / ".gitattributes"
         lic_path = REPO_ROOT / "LICENSE"
 
         self.assertFalse((REPO_ROOT / "packaging" / "shioriflow.spec").exists())
         self.assertFalse((REPO_ROOT / "shioriflow").exists())
 
-        for p in (spec_path, ps1_path, gh_path, pyproj_path, req_path, env_ex_path, gi_path, lic_path):
+        for p in (spec_path, ps1_path, gh_path, pyproj_path, req_path, env_ex_path, gi_path, ga_path, lic_path):
             self.assertTrue(p.is_file(), f"Missing packaging/project file: {p}")
+
+        ga_text = ga_path.read_text(encoding="utf-8")
+        self.assertIn("*.py text eol=lf", ga_text)
+        self.assertIn("*.md text eol=lf", ga_text)
+        self.assertIn("*.ps1 text eol=crlf", ga_text)
 
         lic_text = lic_path.read_text(encoding="utf-8")
         self.assertIn("MIT License", lic_text)
@@ -155,6 +162,8 @@ class TestDocsAndPackaging(unittest.TestCase):
 
         pyproj = tomllib.loads(pyproj_path.read_text(encoding="utf-8"))
         self.assertEqual(pyproj["project"]["name"], "sumiwataru")
+        self.assertEqual(pyproj["project"]["version"], sumiwataru.__version__)
+        self.assertEqual(SERVER_VERSION, sumiwataru.__version__)
         self.assertEqual(pyproj["project"]["scripts"]["sumiwataru-mcp"], "sumiwataru.mcp_server:main")
         self.assertEqual(pyproj["project"]["gui-scripts"]["sumiwataru-gui"], "sumiwataru.gui.app:run_gui")
         self.assertEqual(pyproj["tool"]["setuptools"]["packages"]["find"]["include"], ["sumiwataru*"])
