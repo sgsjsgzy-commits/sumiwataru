@@ -16,13 +16,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 import json
-import os
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Any
 
-from sumiwataru import APP_NAME
 from sumiwataru.config import STYLE_PRESETS, load_config
 from sumiwataru.epub_io import (
     BookMetadata,
@@ -40,30 +38,13 @@ from sumiwataru.epub_io import (
     unpack_epub,
 )
 from sumiwataru.lore_search import KANA_RE, LoreResult, LoreSearcher
-from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation
-from sumiwataru.prompts import build_fused_translate_prompts, resolve_style_preset
-from sumiwataru.state import WorkState
+from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation, glossary_pairs, write_qa_report
+from sumiwataru.prompts import build_fused_translate_prompts, paragraph_context, resolve_style_preset
+from sumiwataru.state import WorkState, _atomic_write_json
 
 MANIFEST_FILENAME = "manifest.json"
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
 
 
 def _load_manifest(work_dir: Path | str) -> tuple[Path, dict[str, Any]]:
@@ -101,25 +82,6 @@ def _safe_payload_filename(index: int, href: str) -> str:
     return f"chapters/{index:04d}_{safe_href}.json"
 
 
-def _write_qa_report(work_dir: Path, issues: list[QAIssue]) -> Path:
-    report_path = work_dir / "qa_report.md"
-    lines = [
-        f"# {APP_NAME} 译文自动质检报告",
-        "",
-        f"共检出 **{len(issues)}** 项需复核条目。",
-        "",
-    ]
-    if not issues:
-        lines.append("- 全部译文段落均已通过自动标点、假名残留、引号闭合与长度比例检查。")
-    else:
-        lines.append("## 建议复核的段落")
-        lines.append("")
-        for issue in issues:
-            lines.append(
-                f"- `{issue.chapter_href}` / `{issue.pid}` — **{issue.reason}**：{issue.text_preview}"
-            )
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return report_path
 
 
 def init_book_workspace(
@@ -141,6 +103,8 @@ def init_book_workspace(
 
     work_p = Path(work_dir).resolve() if work_dir else (src_path.parent / "work" / src_path.stem)
     work_p.mkdir(parents=True, exist_ok=True)
+    state = WorkState(work_p)
+    state.bind_source(src_path, strip_furigana)
     (work_p / "chapters").mkdir(parents=True, exist_ok=True)
 
     cfg = load_config()
@@ -158,8 +122,6 @@ def init_book_workspace(
     if suffix == ".epub":
         source_type = "epub"
         extract_dir = work_p / "epub_unpacked"
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir)
         unpack_epub(src_path, extract_dir)
         opf_path, spine_items = get_spine_html_paths(extract_dir)
         meta = get_book_metadata(opf_path, extract_dir)
@@ -260,7 +222,6 @@ def init_book_workspace(
     }
     _atomic_write_json(work_p / MANIFEST_FILENAME, manifest)
 
-    state = WorkState(work_p)
     state.set_book_meta(title=meta.title, author=meta.author, language=meta.language)
     state.set_chapter_order([c["href"] for c in manifest_chapters])
 
@@ -353,7 +314,6 @@ def lookup_official_lore(
                         results[jp] = res
                         if res.status in ("official_found", "cached") and res.zh_name:
                             searcher._apply_result_to_state(state, jp, cat, res)
-                state.save_glossary()
         else:
             batch_res = searcher.batch_lookup_glossary(
                 state,
@@ -524,9 +484,9 @@ def get_next_batch(
             "total_chunks": total_chunks,
             "completed_paragraphs": done_paras,
             "total_paragraphs": total_paras,
-            "remaining_chunks": 0,
-            "remaining_paragraphs": 0,
-            "message": "所有章节与段落均已完成翻译，可调用 pack_translated_book 导出成书。",
+            "remaining_chunks": remaining_chunks,
+            "remaining_paragraphs": remaining_paras,
+            "message": "本章已完成，可继续领取其他章节。" if remaining_paras else "全书翻译完成，可导出成书。",
         }
 
     all_paras = _load_chapter_paragraphs(work_p, target_chapter)
@@ -537,18 +497,25 @@ def get_next_batch(
     for chunk in selected_chunks:
         batch_pids.extend(chunk.get("pids") or [])
 
-    batch_paras = [para_by_pid[pid] for pid in batch_pids if pid in para_by_pid]
-    first_pos = pid_to_pos.get(batch_paras[0].pid, 0) if batch_paras else 0
+    pending_pids = [pid for pid in batch_pids if not (target_cache.get(pid) or {}).get("final")]
+    first_pos = pid_to_pos[pending_pids[0]]
+    batch_paras = []
+    for offset, pid in enumerate(pending_pids):
+        if pid_to_pos[pid] != first_pos + offset:
+            break
+        batch_paras.append(para_by_pid[pid])
+    included = {p.pid for p in batch_paras}
 
     settings = manifest.get("settings") or {}
     ctx_size = int(settings.get("context_window_paragraphs", 5))
-    ctx_slice = all_paras[max(0, first_pos - ctx_size) : first_pos]
-    context_before_jp = [p.text for p in ctx_slice]
-    context_before_zh = [
-        str((target_cache.get(p.pid) or {}).get("final") or "")
-        for p in ctx_slice
-        if (target_cache.get(p.pid) or {}).get("final")
-    ]
+    previous = []
+    chapter_pos = chapters.index(target_chapter)
+    if chapter_pos and first_pos < ctx_size:
+        prior = chapters[chapter_pos - 1]
+        prior_cache = state.load_chapter_cache(prior["href"])
+        previous = [(p.text, (prior_cache.get(p.pid) or {}).get("final") or "（此段暂无定稿）")
+                    for p in _load_chapter_paragraphs(work_p, prior)[-ctx_size:]]
+    context_before_jp, context_before_zh = paragraph_context(all_paras, target_cache, first_pos, ctx_size, previous)
 
     cfg = load_config()
     style_cfg = dict(cfg.get("style") or {})
@@ -556,9 +523,9 @@ def get_next_batch(
     style_cfg["active_preset"] = preset_id
 
     preset_name, voice_guide, few_shot_examples = resolve_style_preset(style_cfg)
-    batch_jp_blob = "\n".join(p.text for p in batch_paras)
+    batch_jp_blob = "\n".join([*context_before_jp, *(p.text for p in batch_paras)])
     glossary_text = state.format_glossary_for_prompt(filter_text=batch_jp_blob)
-    recent_summaries = state.format_recent_summaries(limit=3, up_to_href=target_chapter["href"])
+    recent_summaries = state.format_recent_summaries(up_to_href=target_chapter["href"], relevant_text=batch_jp_blob)
 
     sys_prompt, user_prompt = build_fused_translate_prompts(
         paragraphs=batch_paras,
@@ -569,7 +536,7 @@ def get_next_batch(
         style_cfg=style_cfg,
     )
 
-    is_last_chunk = remaining_pending_in_chapter_after == 0
+    is_last_chunk = remaining_pending_in_chapter_after == 0 and len(batch_paras) == len(pending_pids)
     return {
         "status": "pending",
         "done": False,
@@ -578,7 +545,7 @@ def get_next_batch(
         "chapter_index": target_chapter["index"],
         "chapter_href": target_chapter["href"],
         "chapter_title": target_chapter["title"],
-        "chunk_indices": [c["chunk_index"] for c in selected_chunks],
+        "chunk_indices": [c["chunk_index"] for c in selected_chunks if included.intersection(c["pids"])],
         "is_last_chunk_of_chapter": is_last_chunk,
         "paragraphs": [
             {
@@ -642,8 +609,8 @@ def submit_translation_batch(
     punct_cfg = cfg.get("punctuation") or {}
     state = WorkState(work_p)
     state.set_chapter_order([c["href"] for c in chapters])
-    cache = state.load_chapter_cache(chapter_href)
-
+    names = glossary_pairs(state, confirmed_only=True)
+    updates = {}
     accepted_pids: list[str] = []
     unknown_pids: list[str] = []
     cleaned_map: dict[str, str] = {}
@@ -654,20 +621,14 @@ def submit_translation_batch(
         if pid not in orig_by_pid:
             unknown_pids.append(pid)
             continue
-        cleaned = clean_punctuation(str(raw_text or ""), punct_cfg)
-        issues = check_paragraph_qa(chapter_href, pid, cleaned, source_jp=orig_by_pid[pid])
+        cleaned = clean_punctuation(raw_text, punct_cfg) if isinstance(raw_text, str) else ""
+        if not cleaned:
+            raise ValueError(f"{chapter_href} / {pid} 需要非空译文字符串。")
+        issues = check_paragraph_qa(chapter_href, pid, cleaned, source_jp=orig_by_pid[pid], confirmed_names=names)
         qa_issues.extend(issues)
 
-        entry = dict(cache.get(pid) or {})
-        entry.update(
-            {
-                "draft": cleaned,
-                "polished": cleaned,
-                "final": cleaned,
-                "source": "agent",
-            }
-        )
-        cache[pid] = entry
+        updates[pid] = {"jp": orig_by_pid[pid], "draft": cleaned, "polished": cleaned,
+                        "final": cleaned, "source": "agent"}
         accepted_pids.append(pid)
         cleaned_map[pid] = cleaned
 
@@ -676,13 +637,13 @@ def submit_translation_batch(
             f"None of the submitted PIDs matched chapter '{chapter_href}'. Unknown PIDs: {unknown_pids}"
         )
 
-    state.save_chapter_cache(chapter_href, cache)
+    cache = state.update_chapter_cache(chapter_href, updates)
 
-    if summary and str(summary).strip():
+    ch_done_paras = sum(1 for p in all_paras if (cache.get(p.pid) or {}).get("final"))
+    if ch_done_paras == len(all_paras) and summary and str(summary).strip():
         state.record_chapter_summary(chapter_href, str(summary).strip())
 
     done_chunks, total_chunks, done_paras, total_paras = _count_pending(manifest, state)
-    ch_done_paras = sum(1 for p in all_paras if (cache.get(p.pid) or {}).get("final"))
     pct = round(100.0 * done_paras / max(total_paras, 1), 2)
 
     return {
@@ -711,6 +672,7 @@ def get_workflow_status(work_dir: str | Path) -> dict[str, Any]:
 
     chapter_statuses: list[dict[str, Any]] = []
     total_qa_issues = 0
+    names = glossary_pairs(state, confirmed_only=True)
     done_chunks = 0
     total_chunks = 0
     done_paras = 0
@@ -727,7 +689,7 @@ def get_workflow_status(work_dir: str | Path) -> dict[str, Any]:
             zh = str((cache.get(p.pid) or {}).get("final") or "")
             if zh:
                 ch_done_paras += 1
-                ch_issues += len(check_paragraph_qa(href, p.pid, zh, source_jp=p.text))
+                ch_issues += len(check_paragraph_qa(href, p.pid, zh, source_jp=p.text, confirmed_names=names))
 
         chunks = ch.get("chunks") or []
         ch_done_chunks = sum(
@@ -796,6 +758,7 @@ def get_workflow_status(work_dir: str | Path) -> dict[str, Any]:
 def pack_translated_book(
     work_dir: str | Path,
     output_path: str | Path | None = None,
+    *, allow_partial: bool = False,
 ) -> dict[str, Any]:
     """Write checkpointed translations back into EPUB/TXT, generate qa_report.md, and repack."""
     work_p, manifest = _load_manifest(work_dir)
@@ -822,6 +785,7 @@ def pack_translated_book(
     final_maps: dict[str, dict[str, str]] = {}
     total_paras = 0
     done_paras = 0
+    names = glossary_pairs(state, confirmed_only=True)
 
     for ch in manifest.get("chapters") or []:
         href = ch["href"]
@@ -834,38 +798,43 @@ def pack_translated_book(
             if zh:
                 fmap[p.pid] = zh
                 done_paras += 1
-                all_issues.extend(check_paragraph_qa(href, p.pid, zh, source_jp=p.text))
+                all_issues.extend(check_paragraph_qa(href, p.pid, zh, source_jp=p.text, confirmed_names=names))
+            elif allow_partial:
+                all_issues.extend(check_paragraph_qa(href, p.pid, "", source_jp=p.text))
         final_maps[href] = fmap
 
+    if done_paras < total_paras and not allow_partial:
+        raise ValueError(f"仍有 {total_paras - done_paras} 段待译。继续翻译，或使用 --allow-partial 导出预览。")
+    if out_p == source_path.resolve():
+        raise ValueError("输出路径与原书相同，请选择另一文件名。")
     if source_type == "epub":
         extract_dir = Path(manifest["extract_dir"])
         if not extract_dir.is_dir():
             raise FileNotFoundError(f"Unpacked EPUB directory not found: {extract_dir}")
 
         # Stage a fresh copy so repeated pack calls stay idempotent
-        staging_dir = work_p / "epub_pack_staging"
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir)
-        shutil.copytree(extract_dir, staging_dir)
+        with tempfile.TemporaryDirectory(prefix="pack-", dir=work_p) as folder:
+            staging_dir = Path(folder)
+            shutil.copytree(extract_dir, staging_dir, dirs_exist_ok=True)
 
-        opf_path, spine_items = get_spine_html_paths(staging_dir)
-        for idx, (href, abs_path) in enumerate(spine_items, 1):
-            fmap = final_maps.get(href)
-            if not fmap:
-                continue
-            ch_doc = parse_chapter(idx, href, abs_path, strip_furigana=strip_furigana)
-            if ch_doc.paragraphs:
-                apply_translations_to_chapter(
-                    ch_doc,
-                    fmap,
-                    bilingual=bilingual,
-                    target_lang=target_lang,
-                )
+            opf_path, spine_items = get_spine_html_paths(staging_dir)
+            for idx, (href, abs_path) in enumerate(spine_items, 1):
+                fmap = final_maps.get(href)
+                if not fmap:
+                    continue
+                ch_doc = parse_chapter(idx, href, abs_path, strip_furigana=strip_furigana)
+                if ch_doc.paragraphs:
+                    apply_translations_to_chapter(
+                        ch_doc,
+                        fmap,
+                        bilingual=bilingual,
+                        target_lang=target_lang,
+                    )
 
-        if force_horizontal:
-            convert_epub_to_horizontal(staging_dir, opf_path, target_lang=target_lang)
+            if force_horizontal:
+                convert_epub_to_horizontal(staging_dir, opf_path, target_lang=target_lang)
 
-        repack_epub(staging_dir, out_p)
+            repack_epub(staging_dir, out_p)
     else:
         chapter_docs: list[ChapterDoc] = []
         for ch in manifest.get("chapters") or []:
@@ -883,11 +852,11 @@ def pack_translated_book(
             )
         export_txt_book(chapter_docs, final_maps, out_p, bilingual=bilingual)
 
-    qa_report_path = _write_qa_report(work_p, all_issues)
+    qa_report_path = write_qa_report(work_p, all_issues)
     pct = round(100.0 * done_paras / max(total_paras, 1), 2)
 
     return {
-        "status": "ok",
+        "status": "ok" if done_paras == total_paras else "partial",
         "work_dir": str(work_p),
         "output_path": str(out_p),
         "qa_report_path": str(qa_report_path),

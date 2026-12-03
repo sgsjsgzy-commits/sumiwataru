@@ -164,6 +164,7 @@ def _build_agent_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("work_dir_pos", nargs="?", default=None, help="工作区目录")
     p_pack.add_argument("-w", "--work-dir", type=Path, default=None, help="工作区目录")
     p_pack.add_argument("-o", "--output", type=Path, default=None, help="输出 EPUB/TXT 路径")
+    p_pack.add_argument("--allow-partial", action="store_true", help="导出试读本，待译段保留日文并列入 QA 报告")
 
     return parser
 
@@ -252,6 +253,7 @@ def _run_agent(argv: list[str]) -> int:
             res = agent_workflow.pack_translated_book(
                 work_dir=work_dir,
                 output_path=args.output,
+                allow_partial=args.allow_partial,
             )
             _print_json(res)
             return 0

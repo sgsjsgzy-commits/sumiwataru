@@ -36,16 +36,7 @@ from PyQt6.QtWidgets import (
 
 from sumiwataru.agent_workflow import init_book_workspace, pack_translated_book
 from sumiwataru.config import DEFAULT_CONFIG, save_config
-from sumiwataru.epub_io import (
-    ChapterDoc,
-    apply_translations_to_chapter,
-    convert_epub_to_horizontal,
-    export_txt_book,
-    get_spine_html_paths,
-    parse_chapter,
-    repack_epub,
-    unpack_epub,
-)
+from sumiwataru.epub_io import ChapterDoc
 from sumiwataru.gui import (
     CardFrame,
     PillBadge,
@@ -53,7 +44,7 @@ from sumiwataru.gui import (
     WorkerThread,
     make_section_header,
 )
-from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation
+from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation, glossary_pairs
 from sumiwataru.state import WorkState
 
 
@@ -167,6 +158,8 @@ class ReviewView(QWidget):
         self.btn_next_issue.clicked.connect(self._jump_to_next_issue)
         row2.addWidget(self.btn_next_issue)
         ctrl_l.addLayout(row2)
+        self.partial_preview = QCheckBox("导出试读本（待译段保留原文）")
+        ctrl_l.addWidget(self.partial_preview)
         root.addWidget(ctrl_card)
 
         # Vertical Splitter: Paragraph Table (top) + Side-by-Side JP/ZH Editor (bottom)
@@ -334,13 +327,14 @@ class ReviewView(QWidget):
         rows_data: list[tuple[str, str, str, list[QAIssue]]] = []
         total_issues = 0
         translated_cnt = 0
+        names = glossary_pairs(self._state, confirmed_only=True)
 
         for p in ch.paragraphs:
             entry = self._current_cache.get(p.pid) or {}
             zh = str(entry.get("final") or entry.get("draft") or "").strip()
             if zh:
                 translated_cnt += 1
-            issues = check_paragraph_qa(ch.href, p.pid, zh, source_jp=p.text) if zh else []
+            issues = check_paragraph_qa(ch.href, p.pid, zh, source_jp=p.text, confirmed_names=names) if zh else []
             if issues:
                 total_issues += len(issues)
 
@@ -414,10 +408,9 @@ class ReviewView(QWidget):
     def _save_pid_translation(self, pid: str, jp_text: str, new_zh: str) -> None:
         if self._state is None or not self._current_href:
             return
-        entry = self._current_cache.setdefault(pid, {"jp": jp_text})
-        entry["jp"] = jp_text
-        entry["final"] = new_zh
-        self._state.save_chapter_cache(self._current_href, self._current_cache)
+        self._current_cache = self._state.update_chapter_cache(
+            self._current_href, {pid: {"jp": jp_text, "final": new_zh, "source": "user"}},
+        )
 
     def _on_table_item_edited(self, item: QTableWidgetItem) -> None:
         if self._populating or item.column() != 3:
@@ -431,7 +424,8 @@ class ReviewView(QWidget):
         self._save_pid_translation(pid, jp_text, new_zh)
         if pid == self._selected_pid:
             self.zh_editor.setPlainText(new_zh)
-        issues = check_paragraph_qa(self._current_href, pid, new_zh, source_jp=jp_text) if new_zh else []
+        names = glossary_pairs(self._state, confirmed_only=True)
+        issues = check_paragraph_qa(self._current_href, pid, new_zh, jp_text, names) if new_zh else []
         qa_text = " / ".join(i.reason for i in issues) if issues else ("通过" if new_zh else "待翻译")
         self._populating = True
         try:
@@ -457,7 +451,8 @@ class ReviewView(QWidget):
             try:
                 if self.para_table.item(row, 3):
                     self.para_table.item(row, 3).setText(new_zh)
-                issues = check_paragraph_qa(self._current_href, self._selected_pid, new_zh, source_jp=jp_text)
+                names = glossary_pairs(self._state, confirmed_only=True)
+                issues = check_paragraph_qa(self._current_href, self._selected_pid, new_zh, jp_text, names)
                 qa_text = " / ".join(i.reason for i in issues) if issues else ("通过" if new_zh else "待翻译")
                 if self.para_table.item(row, 1):
                     self.para_table.item(row, 1).setText(qa_text)
@@ -504,8 +499,8 @@ class ReviewView(QWidget):
         out_path = Path(out_str)
         work_dir = self._state.work_dir
         src_path = self._source_path
-        chapters = list(self._chapters)
-        epub_cfg = dict(self._config.get("epub") or {})
+        config = copy.deepcopy(self._config)
+        allow_partial = self.partial_preview.isChecked()
 
         self.btn_repack.setEnabled(False)
         self.qa_summary_badge.setText("正在重打包导出...")
@@ -514,61 +509,15 @@ class ReviewView(QWidget):
         def task(_ctx: WorkerContext) -> dict[str, Any]:
             manifest_path = work_dir / "manifest.json"
             if manifest_path.is_file():
-                return pack_translated_book(work_dir, out_path)
+                return pack_translated_book(work_dir, out_path, allow_partial=allow_partial)
 
-            state = WorkState(work_dir)
-            strip_furigana = bool(epub_cfg.get("strip_furigana", True))
-            force_horizontal = bool(epub_cfg.get("force_horizontal", True))
-            bilingual = bool(epub_cfg.get("bilingual", False))
-            target_lang = str(epub_cfg.get("target_lang", "zh-CN"))
+            from sumiwataru.pipeline import TranslationRunner
 
-            final_maps: dict[str, dict[str, str]] = {}
-            issues: list[QAIssue] = []
-            done_paras = 0
-            total_paras = 0
-            for ch in chapters:
-                cache = state.load_chapter_cache(ch.href)
-                fmap: dict[str, str] = {}
-                total_paras += len(ch.paragraphs)
-                for p in ch.paragraphs:
-                    zh = str((cache.get(p.pid) or {}).get("final") or "").strip()
-                    if zh:
-                        fmap[p.pid] = zh
-                        done_paras += 1
-                        issues.extend(check_paragraph_qa(ch.href, p.pid, zh, source_jp=p.text))
-                final_maps[ch.href] = fmap
-
-            if src_path.suffix.lower() == ".txt":
-                export_txt_book(chapters, final_maps, out_path, bilingual=bilingual)
-            else:
-                staging = work_dir / "epub_repack_staging"
-                unpack_epub(src_path, staging)
-                opf_path, spine_items = get_spine_html_paths(staging)
-                for idx, (href, abs_path) in enumerate(spine_items, 1):
-                    fmap = final_maps.get(href)
-                    if not fmap:
-                        continue
-                    ch_doc = parse_chapter(idx, href, abs_path, strip_furigana=strip_furigana)
-                    if ch_doc.paragraphs:
-                        apply_translations_to_chapter(ch_doc, fmap, bilingual=bilingual, target_lang=target_lang)
-                if force_horizontal:
-                    convert_epub_to_horizontal(staging, opf_path, target_lang=target_lang)
-                repack_epub(staging, out_path)
-
-            qa_path = work_dir / "qa_report.md"
-            lines = ["# 澄渡 · Sumiwataru 译文自动质检报告\n", f"共检出 **{len(issues)}** 项需复核条目。\n"]
-            for issue in issues:
-                lines.append(f"- `{issue.chapter_href}` / `{issue.pid}` — **{issue.reason}**：{issue.text_preview}")
-            qa_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-            return {
-                "status": "ok",
-                "output_path": str(out_path),
-                "qa_report_path": str(qa_path),
-                "qa_issue_count": len(issues),
-                "translated_paragraphs": done_paras,
-                "total_paragraphs": total_paras,
-            }
+            runner = TranslationRunner(cfg=config)
+            try:
+                return runner.run(src_path, out_path, work_dir, repack_only=True, allow_partial=allow_partial).to_dict()
+            finally:
+                runner.llm.close()
 
         worker = WorkerThread(task, self)
         worker.finished_result.connect(self._on_repack_done)
@@ -580,8 +529,10 @@ class ReviewView(QWidget):
         self.btn_repack.setEnabled(True)
         out_p = res.get("output_path", "")
         issues = res.get("qa_issue_count", 0)
-        self.qa_summary_badge.setText(f"导出成功 · QA {issues} 项")
-        self.qa_summary_badge.apply_tone("success", self._theme)
+        partial = res.get("status") == "partial"
+        label = "试读本已导出" if partial else "导出成功"
+        self.qa_summary_badge.setText(f"{label} · QA {issues} 项")
+        self.qa_summary_badge.apply_tone("warning" if partial else "success", self._theme)
         self.log_message.emit("info", f"重打包导出完成: {out_p} (QA告警: {issues})")
         QMessageBox.information(
             self,

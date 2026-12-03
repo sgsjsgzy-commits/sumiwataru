@@ -1252,9 +1252,8 @@ class LoreSearcher:
                         except Exception:
                             pass
 
-            if hasattr(state, "save_glossary"):
+            if hasattr(state, "save_glossary") and not hasattr(state, "upsert_term"):
                 state.save_glossary()
-
             return results
         finally:
             self.state = old_state

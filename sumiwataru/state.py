@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock
+
+from .epub_io import get_spine_html_paths, parse_chapter, parse_txt_book, unpack_epub
+from .postprocess import clean_punctuation
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,11 +103,13 @@ class WorkState:
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.glossary_path = self.work_dir / "glossary.json"
+        self._glossary_lock = FileLock(str(self.glossary_path) + ".lock", timeout=30)
         self.checkpoint_dir = self.work_dir / "checkpoints"
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.lore_cache_path = self.work_dir / "lore_cache.json"
         self._chapter_order: list[str] = []
-        self.glossary: dict[str, Any] = self._load_glossary()
+        with self._glossary_lock:
+            self.glossary: dict[str, Any] = self._load_glossary()
         self._lore_cache: dict[str, Any] = self._load_lore_cache()
 
     def _empty_glossary(self) -> dict[str, Any]:
@@ -180,7 +188,7 @@ class WorkState:
             return data
 
     def save_glossary(self) -> None:
-        with self._lock:
+        with self._lock, self._glossary_lock:
             _atomic_write_json(self.glossary_path, self.glossary)
 
     def set_book_meta(
@@ -190,7 +198,8 @@ class WorkState:
         language: str | None = None,
         zh_title: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
             meta = self.glossary.setdefault("book_meta", {})
             if title is not None:
                 meta["title"] = title
@@ -207,11 +216,64 @@ class WorkState:
         with self._lock:
             self._chapter_order = list(hrefs)
 
+    def bind_source(self, source: Path, strip_furigana: bool = True) -> None:
+        """Bind checkpoints to the original file and extraction settings before unpacking."""
+        digest = hashlib.sha256()
+        with source.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        kind = source.suffix.lower()
+        identity: dict[str, Any] = {"sha256": digest.hexdigest(), "type": kind}
+        if kind == ".epub":
+            identity["strip_furigana"] = bool(strip_furigana)
+        marker = self.work_dir / "source.json"
+        with FileLock(str(marker) + ".lock", timeout=30):
+            if marker.is_file():
+                if json.loads(marker.read_text(encoding="utf-8")) == identity:
+                    return
+                if self.glossary_path.exists() or (self.work_dir / "manifest.json").exists() or any(self.checkpoint_dir.glob("*.json")):
+                    raise ValueError("原书内容或注音设置已改变，请为此版本选择新的工作目录。")
+            self._verify_legacy_source(source, strip_furigana)
+            _atomic_write_json(marker, identity)
+
+    def _verify_legacy_source(self, source: Path, strip_furigana: bool) -> None:
+        manifest = self.work_dir / "manifest.json"
+        checkpoints = list(self.checkpoint_dir.glob("*.json"))
+        if not manifest.is_file() and not checkpoints:
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            if source.suffix.lower() == ".txt":
+                chapters = parse_txt_book(source)
+            else:
+                unpack_epub(source, folder)
+                _, spine = get_spine_html_paths(folder)
+                chapters = [parse_chapter(i, href, path, strip_furigana=strip_furigana)
+                            for i, (href, path) in enumerate(spine, 1)]
+        paragraphs = {ch.href: {p.pid: p.text for p in ch.paragraphs} for ch in chapters if ch.paragraphs}
+        mismatch = "旧工作目录的段落与原书不匹配，请另选工作目录。"
+        if manifest.is_file():
+            old = json.loads(manifest.read_text(encoding="utf-8"))
+            if [ch["href"] for ch in old["chapters"]] != list(paragraphs):
+                raise ValueError(mismatch)
+            for ch in old["chapters"]:
+                payload = self.work_dir / ch["payload_file"]
+                rows = json.loads(payload.read_text(encoding="utf-8"))
+                if {p["pid"]: p["text"] for p in rows} != paragraphs[ch["href"]]:
+                    raise ValueError(mismatch)
+            return
+        by_file = {self._chapter_file(href): rows for href, rows in paragraphs.items()}
+        for path in checkpoints:
+            rows = by_file.get(path, {})
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if any(pid not in rows or entry.get("jp") != rows[pid] for pid, entry in saved.items()):
+                raise ValueError(mismatch)
+
     def merge_extracted_glossary(self, extracted: dict[str, Any]) -> None:
         """Merge extracted characters/terms without overwriting locked, user-edited, or official entries."""
         if not isinstance(extracted, dict):
             return
-        with self._lock:
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
             existing_chars = self.glossary.setdefault("characters", {})
             for jp_name, raw_info in (extracted.get("characters") or {}).items():
                 if not jp_name or not isinstance(raw_info, (dict, str)):
@@ -271,7 +333,8 @@ class WorkState:
             updates.update(data)
         updates.update(kwargs)
 
-        with self._lock:
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
             chars = self.glossary.setdefault("characters", {})
             cur = chars.get(jp_name)
             if cur is None:
@@ -280,8 +343,7 @@ class WorkState:
                 self.save_glossary()
                 return dict(entry)
 
-            incoming_source = str(updates.get("source") or cur.get("source") or "ai")
-            is_user_action = incoming_source == "user" or "locked" in updates or force
+            is_user_action = updates.get("source") == "user" or set(updates) == {"locked"} or force
             if cur.get("locked") and not is_user_action:
                 return dict(cur)
 
@@ -322,7 +384,8 @@ class WorkState:
             updates.update(data)
         updates.update(kwargs)
 
-        with self._lock:
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
             terms = self.glossary.setdefault("terms", {})
             cur = terms.get(jp_term)
             if cur is None:
@@ -331,8 +394,7 @@ class WorkState:
                 self.save_glossary()
                 return dict(entry)
 
-            incoming_source = str(updates.get("source") or cur.get("source") or "ai")
-            is_user_action = incoming_source == "user" or "locked" in updates or force
+            is_user_action = updates.get("source") == "user" or set(updates) == {"locked"} or force
             if cur.get("locked") and not is_user_action:
                 return dict(cur)
 
@@ -405,7 +467,8 @@ class WorkState:
     def record_chapter_summary(self, chapter_href: str, summary: str) -> None:
         if not chapter_href or not summary:
             return
-        with self._lock:
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
             summaries = self.glossary.setdefault("chapter_summaries", [])
             for item in summaries:
                 if item.get("href") == chapter_href:
@@ -415,10 +478,12 @@ class WorkState:
             summaries.append({"href": chapter_href, "summary": summary.strip()})
             self.save_glossary()
 
-    def format_recent_summaries(self, limit: int = 3, up_to_href: str | None = None) -> str:
+    def format_recent_summaries(
+        self, limit: int = 3, up_to_href: str | None = None, relevant_text: str = "",
+    ) -> str:
         with self._lock:
             summaries = list(self.glossary.get("chapter_summaries") or [])
-            if not summaries:
+            if not summaries or limit <= 0:
                 return "（本书开篇，暂无前章摘要）"
 
             if up_to_href:
@@ -440,6 +505,19 @@ class WorkState:
             if not summaries:
                 return "（本书开篇，暂无前章摘要）"
             recent = summaries[-limit:]
+            if relevant_text and len(summaries) > limit:
+                names = {
+                    info["zh_name"] for section in ("terms", "characters")
+                    for jp, info in self.glossary[section].items()
+                    if jp in relevant_text and len(info["zh_name"]) >= 2
+                }
+                matches = []
+                for index, entry in enumerate(summaries[:-limit]):
+                    score = sum(name in entry["summary"] for name in names)
+                    if score:
+                        matches.append((score, index))
+                earlier = sorted(index for _, index in sorted(matches, reverse=True)[:2])
+                recent = [summaries[i] for i in earlier] + recent
             return "\n".join(f"- [{s['href']}] {s['summary']}" for s in recent)
 
     def format_glossary_for_prompt(self, filter_text: str | None = None) -> str:
@@ -507,13 +585,51 @@ class WorkState:
             if path.is_file():
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    # v1.0.1 filled missing model values with the Japanese source at all three stages.
+                    for entry in data.values():
+                        jp = entry.get("jp")
+                        if (not entry.get("source") and jp and entry.get("draft") == entry.get("polished") == jp
+                                and re.search("[ぁ-ゖァ-ヺ]", jp) and entry.get("final") in (jp, clean_punctuation(jp))):
+                            for stage in ("draft", "polished", "final"):
+                                entry.pop(stage, None)
                     return data
             return {}
 
     def save_chapter_cache(self, chapter_id: str, cache: dict[str, dict[str, Any]]) -> None:
-        with self._lock:
-            path = self._chapter_file(chapter_id)
+        path = self._chapter_file(chapter_id)
+        with self._lock, FileLock(str(path) + ".lock", timeout=30):
             _atomic_write_json(path, cache)
+
+    def update_chapter_cache(
+        self, chapter_id: str, entries: dict[str, dict[str, Any]], *, only_unfinished: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Commit changed fields against the latest checkpoint, including across CLI processes."""
+        path = self._chapter_file(chapter_id)
+        with self._lock, FileLock(str(path) + ".lock", timeout=30):
+            cache = self.load_chapter_cache(chapter_id)
+            revised = False
+            for pid, update in entries.items():
+                current = cache.setdefault(pid, {})
+                if only_unfinished and current.get("final"):
+                    continue
+                if "final" in update and current.get("final") and current["final"] != update["final"]:
+                    revised = True
+                current.update(update)
+            _atomic_write_json(path, cache)
+            if revised:
+                with self._glossary_lock:
+                    self.glossary = self._load_glossary()
+                    summaries = self.glossary["chapter_summaries"]
+                    if any(s["href"] == chapter_id for s in summaries):
+                        self.glossary["chapter_summaries"] = [s for s in summaries if s["href"] != chapter_id]
+                        self.save_glossary()
+            return cache
+
+    def remove_glossary_entry(self, section: str, jp: str) -> None:
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
+            self.glossary[section].pop(jp, None)
+            self.save_glossary()
 
     def _load_lore_cache(self) -> dict[str, Any]:
         if self.lore_cache_path.is_file():
@@ -531,6 +647,7 @@ class WorkState:
             return dict(val) if isinstance(val, dict) else None
 
     def set_lore_cache(self, key: str, data: dict[str, Any]) -> None:
-        with self._lock:
+        with self._lock, FileLock(str(self.lore_cache_path) + ".lock", timeout=30):
+            self._lore_cache = self._load_lore_cache()
             self._lore_cache[key] = dict(data)
             _atomic_write_json(self.lore_cache_path, self._lore_cache)

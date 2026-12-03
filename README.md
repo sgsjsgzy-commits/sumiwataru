@@ -21,7 +21,21 @@
 适合已订阅 **Antigravity / Claude Code / Codex CLI / Cursor / OpenClaw** 的用户，**无需购买额外第三方 API Key**：
 - 仓库内置通用 `SKILL.md`（同步配置于 `skills/sumiwataru-translate/`、`.claude/skills/sumiwataru-translate/`、`.agents/skills/sumiwataru-translate/`）与纯 Python 标准库 **MCP 服务（`sumiwataru` / `sumiwataru-mcp`）**及 **`agent` CLI**。
 - 由您订阅的智能体直接接管全流程：`init_book` 解包切分 → 梳理人物/疑难术语并调用 `lookup_official_lore` 优先核查官方译名 → `update_glossary` 锁定词表 → 循环 `get_next_translation_batch` 与 `submit_translation_batch` 按「清澄灵气流」逐批翻译并自查 QA → `pack_translated_book` 导出横排中文成书。
-- 详细接入配置与多客户端代码片段见 [docs/AGENT_WORKFLOW.md](docs/AGENT_WORKFLOW.md)。
+- 接入示例见 [智能体工作流](docs/AGENT_WORKFLOW.md)。两章原创短篇《掌心》展示了改口、跨章物件和一句省略主语的托付。[日中对照试读](docs/examples/palm-bilingual.txt)
+
+## 整本翻译与实测
+
+默认的 `turbo` 和 `precision` 会先并发抽取设定，按原书顺序采纳候选译名，再逐章翻译。开新章时，译者能读到上一章结尾的日文和定稿中文。除最近三章摘要外，当人物或物件再次出现，还可带回最多两段相关的早期摘要。长章按顺序分段归纳，中部发生的事件也会交给摘要模型。
+
+章末交接需要等待前一章完成。对可独立阅读的章节，可关闭 `pipeline.enable_chapter_summary` 以启用章间并发。每章内部按原文顺序翻译。模型漏回段落或返回空值时，程序只补请求有问题的段落。校对过的段落和有效的阶段译文会保存在断点里。
+
+| 同输入离线回归 | v1.0.1 | 此版本 |
+| --- | ---: | ---: |
+| 首次模型响应中故意漏回或损坏的 100 段，经流程恢复为参考译文 | 0/100 | 100/100 |
+| 检出的样文问题（误用锁定译名、时长误译、对白漏引号、引号颠倒、抹平改口、把推测写成断言） | 0/6 | 6/6 |
+| 对修订后样文的误报 | 0 | 0 |
+
+故障样本各含 25 个缺失键、仅含空白的字符串、空值和数组值。测试模型在第二次请求时返回正确译文。译文的叙述视角、人物口吻和停顿，可对读试读原文与中文自行评判。复现用例见 [整本翻译回归测试](tests/test_book_continuity.py)。
 
 ---
 
@@ -192,6 +206,7 @@ python translate_epub.py novel.txt -o novel_zh.txt --preset snappy_banter --no-w
   - 环境变量模板见 [`.env.example`](.env.example)，使用纯标准库解析 `.env`，无需强制安装 `python-dotenv`。
   - GUI 保存的多组 API 档案默认存放于当前目录 `./profiles.json`（若存在）或 `~/.sumiwataru/profiles.json`，亦可通过 `SUMIWATARU_PROFILES_PATH` 自定义路径。
 - **工作目录 `work/<书名>/`**：
+  - `source.json` 记录原书指纹和 EPUB 注音设置，防止同名书或不同修订版串用断点。首次打开旧工作区时会核对保存的原文。
   - `glossary.json`：v2 结构化词表（含人物性别/自称/口吻、术语分类、来源标记 `official_web`/`user`/`ai`、证据 URL、人工锁定状态 `locked` 与章节摘要）
   - `lore_cache.json`：联网官方译名检索缓存
   - `qa_report.md`：自动排版与质检报告（列出疑似残留假名、未闭合双引号、残留 `「」`/`『』` 或异常长度比段落）

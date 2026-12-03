@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import os
 import posixpath
 import re
 import shutil
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
@@ -108,13 +111,28 @@ def unpack_epub(epub_path: Path | str, extract_dir: Path | str) -> Path:
     return extract_dir
 
 
+@contextmanager
+def atomic_output(path: Path) -> Iterator[Path]:
+    """Publish a complete file by replacing it from the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".sumiwataru-", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    temp = Path(name)
+    try:
+        yield temp
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def repack_epub(source_dir: Path | str, output_epub: Path | str) -> Path:
     """Repack EPUB adhering to OCF spec: uncompressed mimetype file first."""
     source_dir = Path(source_dir)
     output_epub = Path(output_epub)
-    output_epub.parent.mkdir(parents=True, exist_ok=True)
+    if source_dir.resolve() in output_epub.resolve().parents:
+        raise ValueError("EPUB 输出位置须在解包目录之外。")
     mimetype_path = source_dir / "mimetype"
-    with zipfile.ZipFile(output_epub, "w") as zf:
+    with atomic_output(output_epub) as temp, zipfile.ZipFile(temp, "w") as zf:
         if mimetype_path.is_file():
             zf.write(mimetype_path, "mimetype", compress_type=zipfile.ZIP_STORED)
         else:
@@ -822,5 +840,6 @@ def export_txt_book(
         if ch_lines:
             blocks.append("\n\n".join(ch_lines))
 
-    output_txt.write_text("\n\n\n".join(blocks) + "\n", encoding="utf-8")
+    with atomic_output(output_txt) as temp:
+        temp.write_text("\n\n\n".join(blocks) + "\n", encoding="utf-8")
     return output_txt

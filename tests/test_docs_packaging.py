@@ -5,11 +5,15 @@ from __future__ import annotations
 import ast
 import os
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 
 import yaml
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 import translate_epub
 import sumiwataru

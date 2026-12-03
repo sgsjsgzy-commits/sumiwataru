@@ -111,7 +111,7 @@ PYTHONUTF8 = "1"
 | `get_next_translation_batch` | `work_dir` | `batch_chunks`, `chapter_href` | 拉取下一批待译段落，附带已过滤词表、前章摘要、前 5 段双语衔接与文风范例 |
 | `submit_translation_batch` | `work_dir`, `chapter_href`, `translations` | `summary` | 提交 `{pid: 译文}`，自动标点规整、执行 QA 检查并原子落盘断点 |
 | `get_book_status` | `work_dir` | — | 查看全书章节完成度、词表统计、官方命中数与 QA 问题计数 |
-| `pack_translated_book` | `work_dir` | `output_path` | 回写 XHTML/TXT（保留插图与内联标签）、强制转中文横排、生成 `qa_report.md` 并打包 |
+| `pack_translated_book` | `work_dir` | `output_path`, `allow_partial` | 全书译完后导出 EPUB/TXT 与 QA 报告。开启 `allow_partial` 可导出含待译原文的试读本 |
 
 ---
 
@@ -157,12 +157,17 @@ python translate_epub.py agent status -w work/book
 
 # 7. 整本译完后回写打包为中文横排 EPUB/TXT + qa_report.md
 python translate_epub.py agent pack -w work/book -o novels/book_zh.epub
+
+# 译到一半时导出试读本，QA 报告逐段列出待译位置
+python translate_epub.py agent pack -w work/book --allow-partial -o novels/book_preview.epub
 ```
 
 ---
 
 ## 4. 质量控制与断点续传说明
 
-1. **原子断点**：每次 `submit_translation_batch` / `agent submit` 均通过临时文件 + `os.replace` 原子写入章节缓存 JSON，中断后再次调用 `get_next_translation_batch` 会自动跳过已完成分块。
+1. 每次提交按段落合并到磁盘上的最新断点。下次取稿时只领取连续的待译段落，可以直接接上同一块里人工校订过的前句。
 2. **即时 QA 拦截**：提交结果后会当场返回 `qa_issues`（检测残留日文假名、未转换的 `「」`/`『』`、未闭合中文双引号 `“”`、空译文或疑似未翻译原文、异常长度比）。除误报外，若确为真缺陷，直接针对对应 `pid` 再次 `submit` 即可覆写修复。
 3. **官方设定优先**：`update_glossary` 默认 `lock=true` 并将来源标记为 `user`（联网确认条目标记为 `official_web`），后续自动抽取绝不会覆盖已锁定的官方或人工定译。
+4. 换章时可参考前章末尾的日中对照。词条重现时，`recent_summaries` 还会检索相关的早期摘要。章末的 `summary` 宜写清互称变化、物件去向、未兑现的约定以及人物此刻知道的事。修订已完成段落会使该章旧摘要失效，可在同次提交附上修订后的摘要。
+5. 锁定译名、对白引号、秒数等可疑差异会在提交回执、状态统计和最终报告中出现。核对原文后可只重交相应的 PID。试读导出的 `status` 为 `partial`，并分别返回已译段数和总段数。

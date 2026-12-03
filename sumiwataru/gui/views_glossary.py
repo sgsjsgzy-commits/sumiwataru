@@ -536,8 +536,7 @@ class GlossaryView(QWidget):
         section = "characters" if kind == "character" else "terms"
         entries = self._state.glossary.get(section) or {}
         if jp_key in entries:
-            del entries[jp_key]
-            self._state.save_glossary()
+            self._state.remove_glossary_entry(section, jp_key)
             self.glossary_updated.emit()
             self.refresh_tables()
 
