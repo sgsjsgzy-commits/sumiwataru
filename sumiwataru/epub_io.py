@@ -32,6 +32,7 @@ INLINE_MARKUP_SET = {"img", "svg", "image", "br", "em", "strong", "i", "b", "a"}
 WRAPPER_EMPHASIS_SET = {"em", "strong", "i", "b"}
 
 JP_CHAR_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
+_SCENE_BREAK_RE = re.compile(r"^[\s　*＊・･◇◇◆■□○●☆★―—\-＝=～~]{1,32}$")
 
 TXT_CHAPTER_HEADING_RE = re.compile(
     r"^(?:"
@@ -59,6 +60,7 @@ class ParagraphItem:
     text: str
     tag_name: str
     has_inline_markup: bool = False
+    scene_break_before: bool = False
 
 
 @dataclass
@@ -70,6 +72,161 @@ class ChapterDoc:
     soup: Any
     elements: list[Any]
     paragraphs: list[ParagraphItem]
+
+
+_NON_STORY_HREF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("toc", re.compile(r"(?:^|[/_-])(?:p-)?(?:toc|mokuji|contents|nav)(?:[0-9_-]*)(?:\.[^.]+)?$", re.I)),
+    ("caution", re.compile(r"(?:^|[/_-])(?:p-)?(?:caution|notice|warning|chui|attention)(?:[0-9_-]*)(?:\.[^.]+)?$", re.I)),
+    ("colophon", re.compile(r"(?:^|[/_-])(?:p-)?(?:colophon|okuduke|okuzuke|copyright|credit)(?:[0-9_-]*)(?:\.[^.]+)?$", re.I)),
+    ("reference", re.compile(r"(?:^|[/_-])(?:p-)?(?:references?|biblio(?:graphy)?|citation)(?:[0-9_-]*)(?:\.[^.]+)?$", re.I)),
+    ("frontmatter", re.compile(r"(?:^|[/_-])(?:p-)?(?:cover|titlepage|tobira|ad|advert)(?:[0-9_-]*)(?:\.[^.]+)?$", re.I)),
+)
+_TOC_TITLE_EXACT = {"目次", "もくじ", "目录", "目錄", "contents", "table of contents"}
+_CAUTION_TITLE_HINTS = ("ご注意", "お断り", "本電子書籍", "電子書籍版について", "阅读提示", "阅读说明")
+_COLOPHON_TITLE_EXACT = {"奥付", "おくづけ", "著作権", "版权", "版權", "版权页", "書誌情報"}
+_REFERENCE_TITLE_HINTS = ("参考文献", "引用文献", "出典", "参考资料")
+_FRONTMATTER_TITLE_EXACT = {"表紙", "カバー", "扉", "扉頁", "封面", "书名页"}
+_CAUTION_BODY_KEYWORDS = (
+    "電子書籍",
+    "閲覧環境",
+    "無断転載",
+    "複製",
+    "底本",
+    "本文中の表現",
+    "文字サイズ",
+    "端末により",
+    "リフロー",
+    "フィクションであり",
+    "実在の人物",
+    "制作時の",
+    "ご注意ください",
+    "あらかじめご了承ください",
+    "あらかじめご諒承ください",
+)
+_COLOPHON_BODY_KEYWORDS = (
+    "著者",
+    "発行者",
+    "発行所",
+    "株式会社",
+    "ISBN",
+    "初版",
+    "印刷所",
+    "製本",
+    "装丁",
+    "装幀",
+    "イラスト",
+    "Copyright",
+    "©",
+    "All rights reserved",
+    "定価",
+    "電子版",
+    "KADOKAWA",
+    "講談社",
+    "集英社",
+    "小学館",
+    "新潮社",
+    "早川書房",
+    "SBクリエイティブ",
+    "オーバーラップ",
+    "ホビージャパン",
+    "宝島社",
+    "一迅社",
+)
+_TOC_LINE_EXTRA_RE = re.compile(
+    r"^(?:[0-9０-９一二三四五六七八九十]+[\s　.．、]+.{1,30}|"
+    r"(?:カバー|口絵|表紙|扉|目次|奥付|あとがき|プロローグ|エピローグ|序章|終章|幕間|解説|参考文献|引用文献).*)$"
+)
+
+
+def classify_chapter_kind(
+    chapter_or_href: ChapterDoc | str,
+    title: str = "",
+    paragraphs: Iterable[ParagraphItem | str] | None = None,
+) -> str:
+    """Classify a chapter as 'story' or a non-story kind ('toc', 'caution', 'colophon', 'reference', 'frontmatter')."""
+    if isinstance(chapter_or_href, ChapterDoc):
+        href = chapter_or_href.href
+        ch_title = chapter_or_href.title or title
+        raw_paras: Iterable[ParagraphItem | str] = chapter_or_href.paragraphs if paragraphs is None else paragraphs
+    else:
+        href = str(chapter_or_href or "")
+        ch_title = title
+        raw_paras = paragraphs or ()
+
+    # 1. Href segment match (most reliable for Japanese publisher EPUBs)
+    norm_href = href.replace("\\", "/").strip()
+    if norm_href:
+        for kind, pat in _NON_STORY_HREF_PATTERNS:
+            if pat.search(norm_href):
+                return kind
+
+    texts: list[str] = []
+    for item in raw_paras:
+        t = item.text if isinstance(item, ParagraphItem) else str(item or "")
+        t = t.strip()
+        if t:
+            texts.append(t)
+
+    # 2. Title or opening heading match
+    title_clean = re.sub(r"[\s　:：\[\]【】「」『』]+", "", (ch_title or "").strip()).lower()
+    first_clean = re.sub(r"[\s　:：\[\]【】「」『』]+", "", texts[0]).lower() if texts else ""
+    for candidate in (title_clean, first_clean):
+        if not candidate:
+            continue
+        if candidate in _TOC_TITLE_EXACT:
+            return "toc"
+        if candidate in _COLOPHON_TITLE_EXACT:
+            return "colophon"
+        if candidate in _FRONTMATTER_TITLE_EXACT:
+            return "frontmatter"
+        if any(h in candidate for h in _REFERENCE_TITLE_HINTS) and len(candidate) <= 12:
+            return "reference"
+        if any(h in candidate for h in _CAUTION_TITLE_HINTS) and len(candidate) <= 20:
+            return "caution"
+
+    if not texts:
+        return "story"
+
+    joined = "\n".join(texts)
+    total_chars = sum(len(t) for t in texts)
+    has_dialogue = ("「" in joined) or ("“" in joined)
+
+    # 3. Content heuristics (guarded against false-flagging narrative prose/dialogue)
+    if not has_dialogue:
+        if total_chars <= 1800 and len(texts) <= 20:
+            caution_hits = sum(1 for kw in _CAUTION_BODY_KEYWORDS if kw in joined)
+            if caution_hits >= 2 or (
+                caution_hits >= 1
+                and total_chars <= 600
+                and any(k in joined for k in ("電子書籍", "フィクションであり", "無断転載"))
+            ):
+                return "caution"
+
+        if total_chars <= 2200 and len(texts) <= 35:
+            colophon_hits = sum(1 for kw in _COLOPHON_BODY_KEYWORDS if kw in joined)
+            strong_colophon = any(k in joined for k in ("©", "Copyright", "ISBN", "発行所", "株式会社", "All rights reserved"))
+            if colophon_hits >= 3 or (colophon_hits >= 2 and strong_colophon):
+                return "colophon"
+
+        if 3 <= len(texts) <= 50:
+            avg_len = total_chars / len(texts)
+            period_ratio = sum(1 for t in texts if "。" in t) / len(texts)
+            heading_hits = sum(
+                1 for t in texts if TXT_CHAPTER_HEADING_RE.match(t) or _TOC_LINE_EXTRA_RE.match(t)
+            )
+            if avg_len <= 28 and period_ratio < 0.15 and heading_hits >= 2 and (heading_hits / len(texts)) >= 0.45:
+                return "toc"
+
+    return "story"
+
+
+def is_non_story_chapter(
+    chapter_or_href: ChapterDoc | str,
+    title: str = "",
+    paragraphs: Iterable[ParagraphItem | str] | None = None,
+) -> bool:
+    """Return True when the chapter is non-story front/back matter (TOC, caution, colophon, references, cover)."""
+    return classify_chapter_kind(chapter_or_href, title=title, paragraphs=paragraphs) != "story"
 
 
 def _local_name(elem: Any) -> str:
@@ -436,8 +593,13 @@ def parse_chapter(
 
     if body is not None:
         seq = 0
+        pending_scene_break = False
         for tag in list(body.iter()):
             lname = _local_name(tag)
+            if lname == "hr":
+                if paragraphs:
+                    pending_scene_break = True
+                continue
             if lname not in BLOCK_TAG_SET:
                 continue
             if _has_nested_block(tag) or _contains_only_media(tag):
@@ -446,7 +608,11 @@ def parse_chapter(
                 _strip_furigana_lxml(tag)
             has_inline = _has_inline_markup(tag, strip_furigana=strip_furigana)
             text = _extract_block_text(tag, strip_furigana=strip_furigana)
-            if not text or not JP_CHAR_RE.search(text):
+            if not text or bool(_SCENE_BREAK_RE.match(text)):
+                if paragraphs:
+                    pending_scene_break = True
+                continue
+            if not JP_CHAR_RE.search(text):
                 continue
             seq += 1
             pid = f"P{seq:04d}"
@@ -457,8 +623,10 @@ def parse_chapter(
                     text=text,
                     tag_name=lname,
                     has_inline_markup=has_inline,
+                    scene_break_before=pending_scene_break,
                 )
             )
+            pending_scene_break = False
             if not doc_title and lname in ("h1", "h2", "h3"):
                 doc_title = text
 
@@ -673,9 +841,6 @@ def convert_epub_to_horizontal(
                 html_path.write_text(patched, encoding="utf-8")
 
 
-_SCENE_BREAK_RE = re.compile(r"^[\s　*＊・･◇◇◆■□○●☆★―—\-＝=～~]{1,12}$")
-
-
 def _is_dialogue_paragraph(text: str) -> bool:
     stripped = (text or "").strip()
     return stripped.startswith(("「", "『", "“", "（"))
@@ -683,7 +848,7 @@ def _is_dialogue_paragraph(text: str) -> bool:
 
 def chunk_paragraphs(
     paragraphs: Iterable[ParagraphItem],
-    max_chars: int = 1600,
+    max_chars: int = 1200,
     max_paragraphs: int | None = None,
 ) -> list[list[ParagraphItem]]:
     """Group paragraphs into bounded chunks by chars and paragraph count, preferring clean scene breaks."""
@@ -691,12 +856,14 @@ def chunk_paragraphs(
     current: list[ParagraphItem] = []
     cur_len = 0
     if max_paragraphs is None or int(max_paragraphs) <= 0:
-        # Auto-cap dialogue-heavy bursts while preserving explicit large-chunk callers.
-        para_limit = max(28, int(max_chars) // 45)
+        # Auto-cap dialogue-heavy bursts (~25 paras at 1200 chars, ~33 at 1600) while preserving large-chunk callers.
+        para_limit = max(22, int(max_chars) // 48)
     else:
         para_limit = max(1, int(max_paragraphs))
     soft_chars = int(max_chars * 0.72)
     soft_paras = max(1, int(para_limit * 0.72))
+    scene_min_chars = min(200, int(max_chars * 0.25))
+    scene_min_paras = min(4, para_limit)
 
     for p in paragraphs:
         p_len = len(p.text)
@@ -705,14 +872,21 @@ def chunk_paragraphs(
 
         at_soft_boundary = False
         if current and not exceeds_chars and not exceeds_paras:
-            reached_soft = (cur_len >= soft_chars) or (len(current) >= soft_paras)
-            if reached_soft:
-                is_heading = p.tag_name in ("h1", "h2", "h3", "h4", "h5", "h6")
-                is_break = bool(_SCENE_BREAK_RE.match((p.text or "").strip()))
-                prev_dialogue = _is_dialogue_paragraph(current[-1].text)
-                cur_dialogue = _is_dialogue_paragraph(p.text)
-                if is_heading or is_break or (prev_dialogue and not cur_dialogue):
-                    at_soft_boundary = True
+            is_heading = p.tag_name in ("h1", "h2", "h3", "h4", "h5", "h6")
+            is_explicit_break = bool(getattr(p, "scene_break_before", False)) or bool(
+                _SCENE_BREAK_RE.match((p.text or "").strip())
+            )
+            if (is_heading or is_explicit_break) and (
+                cur_len >= scene_min_chars or len(current) >= scene_min_paras
+            ):
+                at_soft_boundary = True
+            else:
+                reached_soft = (cur_len >= soft_chars) or (len(current) >= soft_paras)
+                if reached_soft:
+                    prev_dialogue = _is_dialogue_paragraph(current[-1].text)
+                    cur_dialogue = _is_dialogue_paragraph(p.text)
+                    if prev_dialogue and not cur_dialogue:
+                        at_soft_boundary = True
 
         if exceeds_chars or exceeds_paras or at_soft_boundary:
             chunks.append(current)
@@ -743,22 +917,22 @@ def _read_text_auto_encoding(txt_path: Path) -> str:
 
 def _split_large_section_by_size(
     title_prefix: str,
-    lines: list[tuple[str, str]],
+    lines: list[tuple[str, str, bool]],
     target_chars: int = 8000,
-) -> list[tuple[str, list[tuple[str, str]]]]:
-    if sum(len(t) for _, t in lines) <= target_chars * 1.6:
+) -> list[tuple[str, list[tuple[str, str, bool]]]]:
+    if sum(len(t) for _, t, _ in lines) <= target_chars * 1.6:
         return [(title_prefix, lines)]
-    sections: list[tuple[str, list[tuple[str, str]]]] = []
-    buf: list[tuple[str, str]] = []
+    sections: list[tuple[str, list[tuple[str, str, bool]]]] = []
+    buf: list[tuple[str, str, bool]] = []
     acc = 0
     part = 1
-    for tag, line in lines:
+    for tag, line, scene_break in lines:
         if buf and acc + len(line) > target_chars:
             sections.append((f"{title_prefix} ({part})", buf))
             part += 1
             buf = []
             acc = 0
-        buf.append((tag, line))
+        buf.append((tag, line, scene_break))
         acc += len(line)
     if buf:
         suffix = f" ({part})" if part > 1 else ""
@@ -772,35 +946,40 @@ def parse_txt_book(txt_path: Path | str, work_dir: Path | str | None = None) -> 
     content = _read_text_auto_encoding(txt_path)
     raw_lines = content.splitlines()
 
-    raw_sections: list[tuple[str, list[tuple[str, str]]]] = []
+    raw_sections: list[tuple[str, list[tuple[str, str, bool]]]] = []
     cur_title = txt_path.stem or "Chapter 1"
-    cur_lines: list[tuple[str, str]] = []
+    cur_lines: list[tuple[str, str, bool]] = []
     saw_heading = False
+    blank_run = 0
 
     for raw_line in raw_lines:
         stripped = raw_line.strip()
         if not stripped:
+            blank_run += 1
             continue
         if len(stripped) <= 80 and TXT_CHAPTER_HEADING_RE.match(stripped):
             if cur_lines:
                 raw_sections.append((cur_title, cur_lines))
             cur_title = stripped
-            cur_lines = [("h1", stripped)]
+            cur_lines = [("h1", stripped, False)]
             saw_heading = True
+            blank_run = 0
         else:
-            cur_lines.append(("p", stripped))
+            scene_break = bool(cur_lines) and blank_run >= 2
+            cur_lines.append(("p", stripped, scene_break))
+            blank_run = 0
 
     if cur_lines:
         raw_sections.append((cur_title, cur_lines))
 
     # If no headings matched (or a section is enormous), split into manageable size chunks
-    final_sections: list[tuple[str, list[tuple[str, str]]]] = []
+    final_sections: list[tuple[str, list[tuple[str, str, bool]]]] = []
     if not saw_heading:
         for sec_title, sec_lines in raw_sections:
             final_sections.extend(_split_large_section_by_size(sec_title, sec_lines, target_chars=7500))
     else:
         for sec_title, sec_lines in raw_sections:
-            if sum(len(t) for _, t in sec_lines) > 28000:
+            if sum(len(t) for _, t, _ in sec_lines) > 28000:
                 final_sections.extend(_split_large_section_by_size(sec_title, sec_lines, target_chars=12000))
             else:
                 final_sections.append((sec_title, sec_lines))
@@ -815,16 +994,17 @@ def parse_txt_book(txt_path: Path | str, work_dir: Path | str | None = None) -> 
         href = f"txt_chapter_{idx:04d}.txt"
         ch_file = (txt_dir / href) if txt_dir is not None else txt_path
         if txt_dir is not None:
-            ch_file.write_text("\n".join(text for _, text in sec_lines) + "\n", encoding="utf-8")
+            ch_file.write_text("\n".join(text for _, text, _ in sec_lines) + "\n", encoding="utf-8")
 
         paragraphs: list[ParagraphItem] = []
-        for seq, (tag_name, line_text) in enumerate(sec_lines, 1):
+        for seq, (tag_name, line_text, scene_break) in enumerate(sec_lines, 1):
             paragraphs.append(
                 ParagraphItem(
                     pid=f"P{seq:04d}",
                     text=line_text,
                     tag_name=tag_name,
                     has_inline_markup=False,
+                    scene_break_before=scene_break,
                 )
             )
 

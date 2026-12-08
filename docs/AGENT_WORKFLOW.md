@@ -105,13 +105,14 @@ PYTHONUTF8 = "1"
 
 | 工具名 | 必填参数 | 可选参数 | 说明 |
 | --- | --- | --- | --- |
-| `init_book` | `input_path` | `work_dir`, `preset`, `strip_furigana`, `bilingual`, `chunk_max_chars`, `chunk_max_paragraphs` | 解包 EPUB 或按章切分 TXT，按字符+段落双限与场景边界切块，写入 `manifest.json` 与 `glossary.json` |
+| `init_book` | `input_path` | `work_dir`, `preset`, `strip_furigana`, `bilingual`, `chunk_max_chars`, `chunk_max_paragraphs` | 解包 EPUB 或按章切分 TXT，自动识别非正文页（`toc`/`caution`/`colophon`/`reference`），按字符+段落双限与场景边界切块，写入 `manifest.json` 与 `glossary.json` |
+| `scan_book_entities` | `work_dir` | `top_k` | 本地零调用快速预扫全书候选人物、高频术语、第一人称代词分布、非正文页清单与正文开篇样本，并检查是否缺失 `style_profile` |
 | `lookup_official_lore` | `work_dir` | `terms`, `max_workers` | 并发检索 Bangumi（书目+动画兜底）/ Wikipedia (`ja->zh` + `zh-cn` 简繁转换) / 萌娘百科 / Bing & DDG，优先锁定官方译名 |
-| `update_glossary` | `work_dir` | `characters`, `terms`, `style_profile`, `lock` | 写入或锁定人物设定（含 `aliases` 常见简称/性别/自称/口吻）、专有名词与全书文体档案 `style_profile` |
-| `get_next_translation_batch` | `work_dir` | `batch_chunks`, `chapter_href` | 拉取下一批待译段落，附带全书文体档案、智能简称匹配词表、前章摘要、前 8 段双语衔接与正反对比文风范例 |
-| `submit_translation_batch` | `work_dir`, `chapter_href`, `translations` | `summary` | 提交 `{pid: 译文}`，自动标点规整、执行硬 QA（含日汉假朋友检测）与文风诊断（返回 `qa_issues` 与 `style_hints`）并原子落盘断点 |
-| `get_book_status` | `work_dir` | — | 查看全书章节完成度、词表统计、官方命中数与 QA 问题计数 |
-| `pack_translated_book` | `work_dir` | `output_path`, `allow_partial` | 全书译完后导出 EPUB/TXT 与 QA 报告。开启 `allow_partial` 可导出含待译原文的试读本 |
+| `update_glossary` | `work_dir` | `characters`, `terms`, `style_profile`, `narrative_skeleton`, `lock` | 写入或锁定人物设定（含 `aliases` 常见简称/声纹/`relationship_stages`）、专有名词、全书文体档案 `style_profile` 与全书叙事骨架 `narrative_skeleton` |
+| `get_next_translation_batch` | `work_dir` | `batch_chunks`, `chapter_href` | 拉取下一批待译段落，附带全书文体档案、叙事骨架、智能简称匹配分层词表、简称召回前章摘要、前 8 段双语衔接与后 3 段只读预览 |
+| `submit_translation_batch` | `work_dir`, `chapter_href`, `translations` | `summary`, `reject_hard_qa`, `chapter_updates` | 提交 `{pid: 译文}`，自动标点规整、执行硬 QA（含日汉假朋友检测）与文风诊断，支持章末摘要与动态称呼/原话写回并原子落盘断点 |
+| `get_book_status` | `work_dir` | — | 查看全书章节完成度、词表与 `style_profile` 建档护栏状态、官方命中数与 QA 问题计数 |
+| `pack_translated_book` | `work_dir` | `output_path`, `allow_partial` | 打包前自动执行全书跨章一致性终审（目录与正文标题、跨章称谓与专名分裂），导出 EPUB/TXT 与 `qa_report.md`。开启 `allow_partial` 可导出含待译原文的试读本 |
 
 ---
 
@@ -134,6 +135,9 @@ PYTHONUTF8 = "1"
 ```bash
 # 1. 初始化工作区（支持 .epub 或 .txt）
 python translate_epub.py agent init novels/book.epub -w work/book --preset lucid_grace
+
+# 1b. 本地快速预扫全书候选人物、术语、第一人称视角与非正文页
+python translate_epub.py agent scan-entities -w work/book --top-k 30
 
 # 2. 先联网核查书名与已知/待查人名、术语的官方中文译名
 python translate_epub.py agent lookup-lore -w work/book --terms "エリス" "聖剣エクスカリバー"

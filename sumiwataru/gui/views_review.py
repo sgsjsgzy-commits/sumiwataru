@@ -914,7 +914,7 @@ class SettingsView(QWidget):
             f"- 文风预设：{preset}\n\n"
             "请严格按以下四步推进：\n"
             "1. 调用 `init_book` 初始化书籍与章节分块；\n"
-            "2. 扫描全书人物与关键专有名词，调用 `lookup_official_lore` 优先联网检索 Bangumi / Wikipedia / 萌娘百科 的官方中文译名，再调用 `update_glossary` 一并锁定角色表（含 aliases 常见简称与声纹口吻）、术语表与 `style_profile`（全书基调、主视角口吻、人物互称规则、反复意象/双关）；\n"
+            "2. 先调用 `scan_book_entities` 快速预扫全书候选人物、术语、第一人称视角与非正文页，再调用 `lookup_official_lore` 优先联网检索 Bangumi / Wikipedia / 萌娘百科 的官方中文译名，最后调用 `update_glossary` 一并锁定角色表（含 aliases 常见简称与声纹口吻）、术语表、`style_profile`（全书基调、主视角口吻、人物互称规则、反复意象/双关）与可选 `narrative_skeleton`；\n"
             "3. 循环调用 `get_next_translation_batch` 逐批获取原文、上下文与正反语感示范，遵循「简·信·达·雅 × 轻小说在场感」完成中文译文并调用 `submit_translation_batch` 提交：\n"
             "   - 简（轻盈零疙瘩）：承前主语明晰处果断省略，器物五官不用“它/它们”；砍掉日语倒装因果（，是因为……）、解释壳（我是……的/……的状态经历）与“的”字长链；\n"
             "   - 信（贴耳在场感与零假朋友）：紧贴视角人物呼吸、敬语松紧与改口留白，严防日汉假朋友（お湯≠汤水、床≠睡床、手紙≠手纸、勉強≠勉强、目蓋を開く≠睁开眼皮），日常寒暄依情境活译；\n"

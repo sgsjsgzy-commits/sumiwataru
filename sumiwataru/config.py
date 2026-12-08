@@ -49,9 +49,9 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
                 "zh": "图书室窗边，刚一抬头，视线正巧和斜对面的她撞个正着。两人忙不迭错开眼，各自盯回手里的书。",
             },
             {
-                "jp": "「一回くれたスキルを返せって？ 悪いけど先着順だ。――次は『風壁』ごと吹き飛ばすぞ！」",
-                "bad": "“你是说要我归还已经给过一次的技能吗？不好意思，这是先到先得的。——下一次我会连同‘风壁’一起吹飞的！”",
-                "zh": "“给出去的技能还想讨回去？抱歉，先到先得。——下一招，连着‘风壁’一块儿轰飞！”",
+                "jp": "「……別に、怒ってなんかないよ。ただ、一言くらい先に言ってほしかっただけ」",
+                "bad": "“……我并不是在生气哦。只是希望你至少先告诉我一句话而已。”",
+                "zh": "“……真没生气啦。只是觉得，你至少该提前说一声嘛。”",
             },
             {
                 "jp": "アラームを止めて、あと五分間だけと布団に潜り直す。……だめだ、このぬくもりは完全に罠だ。",
@@ -332,15 +332,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "pipeline": {
         "mode": "turbo",  # 'turbo' | 'precision' | 'fast'
         "concurrency": 6,
-        "chunk_max_chars": 1600,
+        "chunk_max_chars": 1200,
         "chunk_max_paragraphs": 0,
         "context_window_paragraphs": 8,
+        "lookahead_paragraphs": 3,
         "enable_glossary_extract": True,
+        "enable_book_consolidation": True,
         "enable_web_lore_search": True,
         "enable_polish": True,
         "enable_critic": True,
         "critic_mode": "targeted",  # 'targeted' | 'all' | 'off'
         "enable_chapter_summary": True,
+        "parallel_chapter_continuity": False,
         "temperature_extract": 0.1,
         "temperature_draft": 0.25,
         "temperature_polish": 0.45,

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from .epub_io import ParagraphItem, atomic_output
+from .epub_io import ChapterDoc, ParagraphItem, TXT_CHAPTER_HEADING_RE, atomic_output, classify_chapter_kind
 
 KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
 JP_CONTENT_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
@@ -110,15 +110,35 @@ _DIGITS = dict(zip("零一二三四五六七八九", range(10)), 两=2, 〇=0)
 _SCALES = {"十": 10, "百": 100, "千": 1000}
 _DURATION = re.compile(
     r"(?<![\d.点半数几幾何十百千万])([0-9]{1,9}|[零〇一二两三四五六七八九十百千]{1,12})"
-    r"\s*(秒|分間|分钟|分鐘|時間|小时|小時)"
+    r"\s*(秒钟|秒鐘|秒|分間|分钟|分鐘|時間|(?:个|個)?小时|(?:个|個)?小時)(?!半)"
 )
-_UNITS = {"秒": "秒", "分間": "分钟", "分钟": "分钟", "分鐘": "分钟",
-          "時間": "小时", "小时": "小时", "小時": "小时"}
+_HALF_DURATION = re.compile(
+    r"(?<![\d一二两三四五六七八九十百千个個])半\s*(?:个|個)?(小时|小時|分钟|分鐘)"
+)
+_UNITS = {
+    "秒": "秒", "秒钟": "秒", "秒鐘": "秒",
+    "分間": "分钟", "分钟": "分钟", "分鐘": "分钟",
+    "時間": "小时", "小时": "小时", "小時": "小时",
+    "个小时": "小时", "个小時": "小时", "個小时": "小时", "個小時": "小时",
+}
+_UNIT_SECONDS = {"秒": 1, "分钟": 60, "小时": 3600}
+
+_SINGLE_CHAR_COMMON_WORDS: dict[str, tuple[str, ...]] = {
+    "秋": ("秋天", "秋季", "秋风", "秋意", "秋日", "中秋", "立秋", "深秋", "初秋", "晚秋", "金秋", "春秋", "千秋", "秋千"),
+    "春": ("春天", "春季", "春风", "春日", "青春", "立春", "新春", "阳春", "早春"),
+    "夏": ("夏天", "夏季", "夏日", "盛夏", "初夏", "仲夏", "立夏", "华夏"),
+    "冬": ("冬天", "冬季", "冬日", "寒冬", "深冬", "初冬", "立冬", "过冬"),
+    "直": ("一直", "直接", "直到", "简直", "笔直", "径直", "直率", "率直", "正直", "直视", "直觉", "直奔", "直截"),
+    "真": ("真的", "真正", "真实", "认真", "天真", "纯真", "当真", "果真", "逼真", "写真"),
+    "明": ("明白", "明天", "明明", "明亮", "明显", "聪明", "说明", "证明", "透明", "天明", "分明"),
+}
+_JP_DIMINUTIVE_SUFFIX_RE = re.compile(r"(?:ちゃん|くん|君|たん|っち)")
 
 
 def _duration_counts(text: str) -> dict[str, Counter]:
+    norm = unicodedata.normalize("NFKC", text)
     values: dict[str, Counter] = {}
-    for numeral, unit in _DURATION.findall(unicodedata.normalize("NFKC", text)):
+    for numeral, unit in _DURATION.findall(norm):
         if numeral.isascii():
             number = int(numeral)
         elif any(char in _SCALES for char in numeral):
@@ -133,7 +153,46 @@ def _duration_counts(text: str) -> dict[str, Counter]:
         else:
             number = int("".join(str(_DIGITS[char]) for char in numeral))
         values.setdefault(_UNITS[unit], Counter())[number] += 1
+    for half_unit in _HALF_DURATION.findall(norm):
+        if half_unit in ("小时", "小時"):
+            values.setdefault("分钟", Counter())[30] += 1
+        else:
+            values.setdefault("秒", Counter())[30] += 1
     return values
+
+
+def _total_duration_seconds(counts: dict[str, Counter]) -> int:
+    return sum(
+        number * freq * _UNIT_SECONDS[unit]
+        for unit, ctr in counts.items()
+        for number, freq in ctr.items()
+    )
+
+
+def _locked_name_issue(jp: str, zh: str, src: str, compact_zh: str) -> str | None:
+    zh_compact = zh.replace(" ", "").replace("　", "")
+    if not zh_compact:
+        return None
+    if zh_compact not in compact_zh:
+        return f"请核对锁定译名 {jp} → {zh}"
+    if len(zh_compact) == 1:
+        masked = compact_zh
+        for word in _SINGLE_CHAR_COMMON_WORDS.get(zh_compact, ()):
+            masked = masked.replace(word, "##")
+        if zh_compact not in masked:
+            return f"请核对锁定译名 {jp} → {zh}"
+        # Flag bare JP name drifting to "阿X/小X" when no diminutive suffix follows JP in source.
+        bare_occurs = False
+        for m in re.finditer(re.escape(jp), src):
+            tail = src[m.end() : m.end() + 4]
+            if not _JP_DIMINUTIVE_SUFFIX_RE.match(tail):
+                bare_occurs = True
+                break
+        if bare_occurs:
+            stripped_affix = masked.replace(f"阿{zh_compact}", "##").replace(f"小{zh_compact}", "##")
+            if zh_compact not in stripped_affix:
+                return f"请核对锁定译名 {jp} → {zh}（疑似混用“阿/小{zh_compact}”）"
+    return None
 
 
 @dataclass
@@ -299,21 +358,43 @@ def check_paragraph_qa(
             issues.append(QAIssue(chapter_href, pid, "原文对白的引号可能遗漏", preview))
         compact = cleaned.replace(" ", "").replace("　", "")
         for jp, zh in confirmed_names:
-            if _jp_term_present(jp, src) and zh.replace(" ", "").replace("　", "") not in compact:
-                issues.append(QAIssue(chapter_href, pid, f"请核对锁定译名 {jp} → {zh}", preview))
+            if _jp_term_present(jp, src):
+                lock_err = _locked_name_issue(jp, zh, src, compact)
+                if lock_err:
+                    issues.append(QAIssue(chapter_href, pid, lock_err, preview))
         for ff_reason in _detect_false_friends(cleaned, src):
             issues.append(QAIssue(chapter_href, pid, ff_reason, preview))
         source_times = _duration_counts(src)
         if source_times:
             target_times = _duration_counts(cleaned)
-            for unit in source_times.keys() & target_times.keys():
-                if source_times[unit] != target_times[unit]:
+            same_total = bool(target_times) and (
+                _total_duration_seconds(source_times) == _total_duration_seconds(target_times)
+            )
+            for unit, src_ctr in source_times.items():
+                if unit in target_times:
+                    if src_ctr != target_times[unit] and not same_total:
+                        issues.append(QAIssue(chapter_href, pid, f"请核对时长（{unit}）", preview))
+                elif not same_total:
                     issues.append(QAIssue(chapter_href, pid, f"请核对时长（{unit}）", preview))
         if len(src) >= 4 and cleaned == src and (KANA_RE.search(src) or len(src) >= 16):
             issues.append(QAIssue(chapter_href, pid, "疑似未翻译（与原文一致）", preview))
         elif len(src) >= 24:
             ratio = len(cleaned) / max(len(src), 1)
-            if ratio < 0.22 or ratio > 3.2:
+            min_ratio = 0.28 if len(src) >= 40 else 0.22
+            if ratio < min_ratio or ratio > 3.2:
+                issues.append(
+                    QAIssue(
+                        chapter_href,
+                        pid,
+                        f"译文长度比例异常(ratio={ratio:.2f})",
+                        preview,
+                    )
+                )
+        elif len(src) >= 12:
+            ratio = len(cleaned) / max(len(src), 1)
+            if len(src) >= 16 and len(cleaned) <= 2:
+                issues.append(QAIssue(chapter_href, pid, "疑似严重漏译（译文过短）", preview))
+            elif ratio > 3.2 and len(cleaned) >= 42:
                 issues.append(
                     QAIssue(
                         chapter_href,
@@ -452,13 +533,64 @@ def collect_style_hints(text: str, source_jp: str = "") -> list[str]:
     return hints
 
 
+_KANA_ISSUE_RE = re.compile(r"^疑似残留日文假名\((\d+)字\)$")
+_RATIO_ISSUE_RE = re.compile(r"^译文长度比例异常\(ratio=([0-9.]+)\)$")
+
+
+def qa_issue_signature(reason: str) -> tuple[str, float | None]:
+    """Normalize a QA issue reason into (category_key, optional_numeric_severity)."""
+    m = _KANA_ISSUE_RE.match(reason)
+    if m:
+        return "疑似残留日文假名", float(m.group(1))
+    m = _RATIO_ISSUE_RE.match(reason)
+    if m:
+        ratio = float(m.group(1))
+        dist = max(0.22 - ratio, ratio - 3.2, 0.0)
+        return "译文长度比例异常", dist
+    return reason, None
+
+
+def critic_fix_is_acceptable(
+    before_qa: Iterable[str],
+    after_qa: Iterable[str],
+    before_style_count: int,
+    after_style_count: int,
+) -> bool:
+    """Reject Critic rewrites that add/worsen QA issues while allowing partial improvements."""
+    before_list = list(before_qa)
+    after_list = list(after_qa)
+    if len(after_list) > len(before_list):
+        return False
+
+    before_map: dict[str, float | None] = {}
+    for reason in before_list:
+        cat, sev = qa_issue_signature(reason)
+        prev = before_map.get(cat)
+        if prev is None or (sev is not None and sev > prev):
+            before_map[cat] = sev
+
+    for reason in after_list:
+        cat, sev = qa_issue_signature(reason)
+        if cat not in before_map:
+            return False
+        before_sev = before_map[cat]
+        if sev is not None and before_sev is not None and sev > before_sev + 1e-6:
+            return False
+
+    if not before_list and after_style_count > before_style_count:
+        return False
+    return True
+
+
 def needs_critic_review(
     paragraphs: Iterable[ParagraphItem],
     translated_map: dict[str, str],
     glossary: Any = None,
+    *,
+    confirmed_only: bool = False,
 ) -> list[str]:
     """Fast deterministic quality gate returning PIDs that merit LLM Critic review."""
-    names = glossary_pairs(glossary)
+    names = glossary_pairs(glossary, confirmed_only=confirmed_only)
     flagged_pids: list[str] = []
 
     for p in paragraphs:
@@ -490,3 +622,295 @@ def needs_critic_review(
             flagged_pids.append(p.pid)
 
     return flagged_pids
+
+
+_TITLE_TRIM_RE = re.compile(r"[\s　:：\-—─―·・.．、。!！?？「」『』《》【】\[\]()（）]+")
+_TOC_TRAILING_PAGE_RE = re.compile(r"[\s　.．・…\-—]+(?:[0-9０-９]{1,4})$")
+_CHAPTER_PREFIX_RE = re.compile(
+    r"^(第[一二三四五六七八九十百千万〇零0-9０-９]+[章話部節幕巻回篇]|"
+    r"プロローグ|エピローグ|序章|終章|幕間|あとがき|外伝|番外編)"
+)
+_HONORIFIC_SCAN_RE = re.compile(
+    r"([\u4E00-\u9FFF々\u30A0-\u30FFー]{1,6})(先輩|くん|さん|ちゃん|お姉さん|姉さん|お兄さん|兄さん|先生)"
+)
+_GENERIC_HONORIFIC_BASES = {
+    "皆", "みな", "奥", "お客", "客", "店員", "お父", "お母", "父", "母", "お姉", "お兄",
+    "姉", "兄", "おじ", "おば", "お爺", "お婆", "彼", "彼女", "誰", "自分", "相手",
+    "先輩", "後輩", "先生", "生徒", "友達", "友人", "家族", "大人", "子供", "子ども",
+    "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "何", "別", "他", "今",
+}
+_HONORIFIC_ZH_BUCKETS: dict[str, tuple[tuple[str, str], ...]] = {
+    "先輩": (("学长", "{b}学长"), ("学姐", "{b}学姐"), ("前辈", "{b}前辈")),
+    "くん": (("君", "{b}君"), ("同学", "{b}同学"), ("阿X", "阿{b}"), ("小X", "小{b}")),
+    "さん": (("小姐", "{b}小姐"), ("先生", "{b}先生"), ("同学", "{b}同学"), ("桑", "{b}桑")),
+    "ちゃん": (("酱", "{b}酱"), ("小X", "小{b}"), ("阿X", "阿{b}")),
+    "姉さん": (("姐姐", "{b}姐姐"), ("大姐", "{b}大姐"), ("姐", "{b}姐")),
+    "お姉さん": (("姐姐", "{b}姐姐"), ("大姐", "{b}大姐"), ("姐", "{b}姐")),
+    "兄さん": (("哥哥", "{b}哥哥"), ("大哥", "{b}大哥"), ("哥", "{b}哥")),
+    "お兄さん": (("哥哥", "{b}哥哥"), ("大哥", "{b}大哥"), ("哥", "{b}哥")),
+    "先生": (("老师", "{b}老师"), ("医生", "{b}医生"), ("先生", "{b}先生")),
+}
+_JP_BOOK_QUOTE_RE = re.compile(r"『([^『』\n]{2,20})』")
+_ZH_BOOK_QUOTE_RE = re.compile(r"[《‘]([^《》‘’\n]{2,24})[》’]")
+
+
+def _norm_title_jp(text: str) -> str:
+    cleaned = _TOC_TRAILING_PAGE_RE.sub("", (text or "").strip())
+    return _TITLE_TRIM_RE.sub("", cleaned)
+
+
+def _norm_title_zh(text: str) -> str:
+    return _TITLE_TRIM_RE.sub("", (text or "").strip())
+
+
+def _extract_primary_heading(chapter: ChapterDoc) -> ParagraphItem | None:
+    for p in chapter.paragraphs[:5]:
+        if p.tag_name in ("h1", "h2", "h3"):
+            return p
+    for p in chapter.paragraphs[:3]:
+        if TXT_CHAPTER_HEADING_RE.match(p.text.strip()):
+            return p
+    if chapter.paragraphs and len(chapter.paragraphs[0].text.strip()) <= 40:
+        return chapter.paragraphs[0]
+    return None
+
+
+def _build_zh_base_map(glossary: Any) -> dict[str, set[str]]:
+    raw = getattr(glossary, "glossary", glossary) if glossary is not None else {}
+    if not isinstance(raw, dict):
+        return {}
+    mapping: dict[str, set[str]] = {}
+    for jp_key, val in (raw.get("characters") or {}).items():
+        if not isinstance(val, dict):
+            continue
+        zh = str(val.get("zh_name") or "").strip()
+        if not zh:
+            continue
+        zh_stems: set[str] = {zh}
+        compact_zh = re.sub(r"[\s　]+", "", zh)
+        if len(compact_zh) == 4 and re.match(r"^[\u4E00-\u9FFF]+$", compact_zh):
+            zh_stems.update({compact_zh[:2], compact_zh[2:]})
+        elif len(compact_zh) == 3 and re.match(r"^[\u4E00-\u9FFF]+$", compact_zh):
+            zh_stems.update({compact_zh[:2], compact_zh[1:]})
+        jp_keys = {jp_key.strip(), re.sub(r"[\s　]+", "", jp_key.strip())}
+        compact_jp = re.sub(r"[\s　]+", "", jp_key.strip())
+        if len(compact_jp) == 4 and re.match(r"^[\u4E00-\u9FFF]+$", compact_jp):
+            jp_keys.update({compact_jp[:2], compact_jp[2:]})
+        elif len(compact_jp) == 3 and re.match(r"^[\u4E00-\u9FFF]+$", compact_jp):
+            jp_keys.add(compact_jp[:2])
+        for alias in val.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                jp_keys.add(alias.strip())
+        for jk in jp_keys:
+            if jk:
+                mapping.setdefault(jk, set()).update(zh_stems)
+    return mapping
+
+
+def audit_book_consistency(
+    chapters: list[ChapterDoc],
+    final_maps: dict[str, dict[str, str]],
+    glossary: Any = None,
+) -> list[QAIssue]:
+    """Pre-pack whole-book consistency audit: TOC vs chapter headings, cross-chapter honorifics, 『…』 terms, and glossary drift."""
+    if not chapters or not final_maps:
+        return []
+
+    issues: list[QAIssue] = []
+    toc_chapters: list[ChapterDoc] = []
+    body_chapters: list[ChapterDoc] = []
+    for ch in chapters:
+        kind = classify_chapter_kind(ch)
+        if kind == "toc":
+            toc_chapters.append(ch)
+        elif kind == "story":
+            body_chapters.append(ch)
+
+    # 1. TOC vs body chapter heading consistency
+    if toc_chapters and body_chapters:
+        heading_by_jp: dict[str, tuple[str, str, str, str]] = {}
+        heading_by_prefix: dict[str, list[tuple[str, str, str, str]]] = {}
+        for ch in body_chapters:
+            fmap = final_maps.get(ch.href) or {}
+            hp = _extract_primary_heading(ch)
+            if hp is None:
+                continue
+            zh_h = str(fmap.get(hp.pid) or "").strip()
+            if not zh_h:
+                continue
+            norm_jp = _norm_title_jp(hp.text)
+            if not norm_jp:
+                continue
+            rec = (ch.href, hp.pid, hp.text.strip(), zh_h)
+            heading_by_jp.setdefault(norm_jp, rec)
+            pm = _CHAPTER_PREFIX_RE.match(norm_jp)
+            if pm:
+                heading_by_prefix.setdefault(pm.group(1), []).append(rec)
+
+        for toc_ch in toc_chapters:
+            toc_map = final_maps.get(toc_ch.href) or {}
+            for p in toc_ch.paragraphs:
+                toc_zh = str(toc_map.get(p.pid) or "").strip()
+                if not toc_zh:
+                    continue
+                norm_toc_jp = _norm_title_jp(p.text)
+                if not norm_toc_jp:
+                    continue
+                matched = heading_by_jp.get(norm_toc_jp)
+                if matched is None:
+                    pm = _CHAPTER_PREFIX_RE.match(norm_toc_jp)
+                    if pm and len(heading_by_prefix.get(pm.group(1), [])) == 1:
+                        cand = heading_by_prefix[pm.group(1)][0]
+                        if _norm_title_jp(cand[2]) == norm_toc_jp or (
+                            len(norm_toc_jp) > len(pm.group(1))
+                            and norm_toc_jp[len(pm.group(1)):] in _norm_title_jp(cand[2])
+                        ):
+                            matched = cand
+                if matched is None:
+                    continue
+                body_href, body_pid, _, body_zh = matched
+                if _norm_title_zh(toc_zh) != _norm_title_zh(body_zh):
+                    issues.append(
+                        QAIssue(
+                            chapter_href=toc_ch.href,
+                            pid=p.pid,
+                            reason=f"跨章目录标题不一致：目录译为「{toc_zh}」，正文 {body_href}/{body_pid} 译为「{body_zh}」",
+                            text_preview=toc_zh[:60],
+                        )
+                    )
+
+    # 2. Cross-chapter honorific/address rendering drift (e.g. 真田先輩 -> 真田学长 vs 真田前辈)
+    zh_base_map = _build_zh_base_map(glossary)
+    # key: (base_jp, jp_suffix) -> dict[bucket_label, (chapter_href, pid, sample_rendering)]
+    hon_observations: dict[tuple[str, str], dict[str, tuple[str, str, str]]] = {}
+    hon_chapters: dict[tuple[str, str], set[str]] = {}
+
+    # 3. Cross-chapter 『…』 bracketed term rendering drift
+    quote_observations: dict[str, dict[str, tuple[str, str]]] = {}
+
+    for ch in body_chapters:
+        fmap = final_maps.get(ch.href) or {}
+        for p in ch.paragraphs:
+            zh = str(fmap.get(p.pid) or "").strip()
+            if not zh:
+                continue
+            jp = p.text
+
+            for m in _HONORIFIC_SCAN_RE.finditer(jp):
+                base_jp, jp_suf = m.group(1), m.group(2)
+                if base_jp in _GENERIC_HONORIFIC_BASES:
+                    continue
+                if len(base_jp) == 1 and not (base_jp in zh_base_map or re.match(r"^[\u4E00-\u9FFF]$", base_jp)):
+                    continue
+                cand_zh_bases = set(zh_base_map.get(base_jp) or set())
+                if re.match(r"^[\u4E00-\u9FFF々]+$", base_jp):
+                    cand_zh_bases.add(base_jp)
+                if not cand_zh_bases:
+                    continue
+                buckets = _HONORIFIC_ZH_BUCKETS.get(jp_suf, ())
+                key = (base_jp, jp_suf)
+                hon_chapters.setdefault(key, set()).add(ch.href)
+                # Prefer longer zh_base and longer bucket first (e.g. 姐姐 before 姐)
+                for zh_b in sorted(cand_zh_bases, key=len, reverse=True):
+                    matched_bucket: tuple[str, str] | None = None
+                    for label, tmpl in buckets:
+                        form = tmpl.format(b=zh_b)
+                        if form in zh:
+                            matched_bucket = (label, form)
+                            break
+                    if matched_bucket is not None:
+                        label, form = matched_bucket
+                        obs = hon_observations.setdefault(key, {})
+                        obs.setdefault(label, (ch.href, p.pid, form))
+                        break
+
+            jp_quotes = _JP_BOOK_QUOTE_RE.findall(jp)
+            if len(jp_quotes) == 1:
+                zh_quotes = _ZH_BOOK_QUOTE_RE.findall(zh)
+                if len(zh_quotes) == 1:
+                    jq = jp_quotes[0].strip()
+                    zq = zh_quotes[0].strip()
+                    if jq and zq:
+                        quote_observations.setdefault(jq, {}).setdefault(zq, (ch.href, p.pid))
+
+    for (base_jp, jp_suf), obs in hon_observations.items():
+        if len(hon_chapters.get((base_jp, jp_suf), ())) < 2 or len(obs) < 2:
+            continue
+        # Only flag if renderings come from at least 2 distinct chapters
+        distinct_ch = {rec[0] for rec in obs.values()}
+        if len(distinct_ch) < 2:
+            continue
+        entries_sorted = list(obs.values())
+        first_href, first_pid, first_form = entries_sorted[0]
+        second_href, second_pid, second_form = entries_sorted[1]
+        issues.append(
+            QAIssue(
+                chapter_href=second_href,
+                pid=second_pid,
+                reason=(
+                    f"跨章称谓译法不一致：「{base_jp}{jp_suf}」在 {first_href} 译作“{first_form}”，"
+                    f"在 {second_href} 译作“{second_form}”"
+                ),
+                text_preview=f"{first_form} / {second_form}",
+            )
+        )
+
+    for jq, obs in quote_observations.items():
+        if len(obs) < 2:
+            continue
+        distinct_ch = {rec[0] for rec in obs.values()}
+        if len(distinct_ch) < 2:
+            continue
+        items = list(obs.items())
+        (z1, (h1, _)), (z2, (h2, p2)) = items[0], items[1]
+        issues.append(
+            QAIssue(
+                chapter_href=h2,
+                pid=p2,
+                reason=f"跨章专名译法不一致：「『{jq}』」在 {h1} 译作“{z1}”，在 {h2} 译作“{z2}”",
+                text_preview=f"{z1} / {z2}",
+            )
+        )
+
+    # 4. Unlocked glossary cross-chapter drift (locked/official entries are already checked per-paragraph)
+    raw_gloss = getattr(glossary, "glossary", glossary) if glossary is not None else {}
+    if isinstance(raw_gloss, dict) and len(body_chapters) >= 2:
+        for section in ("characters", "terms"):
+            for jp_key, val in (raw_gloss.get(section) or {}).items():
+                if not isinstance(val, dict):
+                    continue
+                if val.get("locked") or val.get("source") in ("user", "official_web"):
+                    continue
+                zh_name = str(val.get("zh_name") or "").strip()
+                if len(jp_key) < 2 or len(zh_name) < 2:
+                    continue
+                hit_ch: list[str] = []
+                miss_rec: tuple[str, str, str] | None = None
+                for ch in body_chapters:
+                    fmap = final_maps.get(ch.href) or {}
+                    ch_hit = False
+                    ch_miss: tuple[str, str, str] | None = None
+                    for p in ch.paragraphs:
+                        zh = str(fmap.get(p.pid) or "").strip()
+                        if not zh or not _jp_term_present(jp_key, p.text):
+                            continue
+                        if zh_name in zh:
+                            ch_hit = True
+                        elif ch_miss is None:
+                            ch_miss = (ch.href, p.pid, zh[:60])
+                    if ch_hit:
+                        hit_ch.append(ch.href)
+                    elif ch_miss is not None and miss_rec is None:
+                        miss_rec = ch_miss
+                if hit_ch and miss_rec is not None:
+                    m_href, m_pid, m_prev = miss_rec
+                    issues.append(
+                        QAIssue(
+                            chapter_href=m_href,
+                            pid=m_pid,
+                            reason=f"跨章词表译法分裂：「{jp_key}」在 {hit_ch[0]} 译作“{zh_name}”，但在本章未保持一致",
+                            text_preview=m_prev,
+                        )
+                    )
+
+    return issues

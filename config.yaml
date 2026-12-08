@@ -4,17 +4,21 @@ pipeline:
   # 模式：turbo（全书并发建档+官方设定检索+融合精译+质量门控终审）| precision（完整三阶精译）| fast（单阶极速）
   mode: "turbo"
   concurrency: 6
-  chunk_max_chars: 1600
-  # 0 表示按 chunk_max_chars 自动折算段落上限（约 35 段/块），防止对话密集章单批过大稀释语感
+  chunk_max_chars: 1200
+  # 0 表示按 chunk_max_chars 自动折算段落上限（约 25 段/块），防止对话密集章后半段注意力衰减
   chunk_max_paragraphs: 0
   context_window_paragraphs: 8
+  lookahead_paragraphs: 3
   enable_glossary_extract: true
+  enable_book_consolidation: true
   enable_web_lore_search: true
   enable_polish: true
   enable_critic: true
   # 终审策略：targeted（质量门控精准触发）| all（全段复核）| off（关闭）
   critic_mode: "targeted"
   enable_chapter_summary: true
+  # 开启后在多章并发时携带 Phase 1.5 全书叙事骨架与前章大纲/衔接上下文，兼顾连贯与速度
+  parallel_chapter_continuity: false
   # 初译 0.25 稳准原意；融合/润色 0.45 释放轻小说鲜活语感；终审 0.22 保证改写自然不木讷
   temperature_extract: 0.1
   temperature_draft: 0.25
@@ -81,9 +85,9 @@ style:
         - jp: "図書室の窓際で顔を上げた拍子に、斜め向かいの彼女とばっちり目が合った。お互い慌てて視線を逸らし、手元の本へ目を落とす。"
           bad: "在图书室的窗边抬起头的时候，我的视线和斜对面的她正好撞上了。我们互相慌张地移开视线，把目光落到了手边的书上。"
           zh: "图书室窗边，刚一抬头，视线正巧和斜对面的她撞个正着。两人忙不迭错开眼，各自盯回手里的书。"
-        - jp: "「一回くれたスキルを返せって？ 悪いけど先着順だ。――次は『風壁』ごと吹き飛ばすぞ！」"
-          bad: "“你是说要我归还已经给过一次的技能吗？不好意思，这是先到先得的。——下一次我会连同‘风壁’一起吹飞的！”"
-          zh: "“给出去的技能还想讨回去？抱歉，先到先得。——下一招，连着‘风壁’一块儿轰飞！”"
+        - jp: "「……別に、怒ってなんかないよ。ただ、一言くらい先に言ってほしかっただけ」"
+          bad: "“……我并不是在生气哦。只是希望你至少先告诉我一句话而已。”"
+          zh: "“……真没生气啦。只是觉得，你至少该提前说一声嘛。”"
         - jp: "アラームを止めて、あと五分間だけと布団に潜り直す。……だめだ、このぬくもりは完全に罠だ。"
           bad: "我按掉了闹钟，想着再睡五分钟，重新钻进了被褥里。……不行，这个温暖完全是一个陷阱。"
           zh: "按掉闹钟，盘算着再赖五分钟，一头钻回被窝。……没辙，这股暖意分明是陷阱。"

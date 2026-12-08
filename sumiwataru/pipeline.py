@@ -23,23 +23,27 @@ from sumiwataru.epub_io import (
     export_txt_book,
     get_book_metadata,
     get_spine_html_paths,
+    is_non_story_chapter,
     parse_chapter,
     parse_txt_book,
     repack_epub,
     unpack_epub,
 )
-from sumiwataru.llm_client import LLMClient
+from sumiwataru.llm_client import LLMClient, LLMTruncatedError
 from sumiwataru.lore_search import KANA_RE, LoreResult, LoreSearcher
 from sumiwataru.postprocess import (
     QAIssue,
+    audit_book_consistency,
     check_paragraph_qa,
     clean_punctuation,
     collect_style_hints,
+    critic_fix_is_acceptable,
     glossary_pairs,
     needs_critic_review,
     write_qa_report,
 )
 from sumiwataru.prompts import (
+    build_book_consolidation_prompts,
     build_chapter_summary_prompts,
     build_critic_prompts,
     build_draft_prompts,
@@ -47,6 +51,8 @@ from sumiwataru.prompts import (
     build_glossary_extract_prompts,
     build_polish_prompts,
     paragraph_context,
+    paragraph_lookahead,
+    parse_chapter_summary_response,
     resolve_style_preset,
     split_text_for_extraction,
 )
@@ -344,15 +350,19 @@ class TranslationRunner:
             self.fused_calls = 0
             self.critic_calls = 0
 
-    def _format_glossary_adaptive(self, state: WorkState, filter_text: str) -> str:
-        with state._lock:
-            chars = state.glossary.get("characters") or {}
-            terms = state.glossary.get("terms") or {}
-            total_entries = len(chars) + len(terms)
-        # Keep full glossary when compact so characters referred by surname/alias stay visible.
-        if total_entries <= 80:
-            return state.format_glossary_for_prompt(filter_text=None)
-        return state.format_glossary_for_prompt(filter_text=filter_text)
+    def _format_glossary_adaptive(
+        self,
+        state: WorkState,
+        filter_text: str,
+        *,
+        chapter_href: str | None = None,
+    ) -> str:
+        # Tiered injection gives active characters full voice cards and remaining entries a compact reference.
+        return state.format_glossary_for_prompt(
+            filter_text=filter_text or None,
+            tiered=bool(filter_text),
+            chapter_href=chapter_href,
+        )
 
     @staticmethod
     def _load_extract_done(work_dir: Path) -> set[str]:
@@ -370,6 +380,99 @@ class TranslationRunner:
     @staticmethod
     def _save_extract_done(work_dir: Path, done_hrefs: set[str]) -> None:
         _atomic_write_json(work_dir / "extract_done.json", sorted(done_hrefs))
+
+    @staticmethod
+    def _load_consolidation_done(work_dir: Path) -> bool:
+        marker = work_dir / "consolidation_done.json"
+        return marker.is_file() and (work_dir / "glossary.json").is_file()
+
+    @staticmethod
+    def _save_consolidation_done(work_dir: Path, report: dict[str, Any]) -> None:
+        _atomic_write_json(work_dir / "consolidation_done.json", report)
+
+    @staticmethod
+    def _build_chapter_digests(chapters: list[ChapterDoc], *, max_total_chars: int = 10000) -> list[dict[str, str]]:
+        if not chapters:
+            return []
+        per_ch = max(240, min(900, max_total_chars // max(1, len(chapters))))
+        digests: list[dict[str, str]] = []
+        for ch in chapters:
+            paras = [p.text.strip() for p in ch.paragraphs if p.text.strip()]
+            if not paras:
+                continue
+            head_budget = per_ch // 2
+            mid_budget = per_ch // 4
+            tail_budget = per_ch - head_budget - mid_budget
+
+            def _take(seq: list[str], budget: int) -> str:
+                acc: list[str] = []
+                used = 0
+                for line in seq:
+                    if used and used + len(line) > budget:
+                        break
+                    acc.append(line[:budget])
+                    used += len(line) + 1
+                return "\n".join(acc)
+
+            if sum(len(x) for x in paras) <= per_ch:
+                excerpt = "\n".join(paras)
+            else:
+                head = _take(paras, head_budget)
+                mid_idx = len(paras) // 2
+                mid = _take(paras[mid_idx : mid_idx + 6], mid_budget)
+                tail = _take(paras[-6:], tail_budget)
+                parts = [p for p in (head, mid, tail) if p]
+                excerpt = "\n...\n".join(dict.fromkeys(parts))
+            digests.append({"href": ch.href, "title": ch.title, "excerpt": excerpt})
+        return digests
+
+    def _run_phase15_consolidate(
+        self,
+        story_chapters: list[ChapterDoc],
+        state: WorkState,
+        book_title: str,
+        temp_extract: float,
+        *,
+        overwrite_style_profile: bool,
+        term_conflicts: dict[str, list[str]],
+        style_candidates: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run Phase 1.5 whole-book consolidation + narrative skeleton synthesis with deterministic fallback."""
+        self._check_pause_stop()
+        self._emit("phase", f"Phase 1.5/2：统筹全书 {len(story_chapters)} 个正文章节的词表去重、文体定调与叙事骨架…")
+        digests = self._build_chapter_digests(story_chapters)
+        sys_p, usr_p = build_book_consolidation_prompts(
+            book_title=book_title,
+            chapter_digests=digests,
+            raw_glossary=state.glossary,
+            term_conflicts=term_conflicts,
+            style_candidates=style_candidates,
+        )
+        payload: dict[str, Any] | None = None
+        try:
+            reply = self.llm.chat_json(
+                model=self.models["extract"],
+                system_prompt=sys_p,
+                user_prompt=usr_p,
+                temperature=temp_extract,
+                stop_event=self._cancel_signal,
+            )
+            with self._lock:
+                self.extract_calls += 1
+            if isinstance(reply, dict):
+                payload = reply
+        except (_RunStopped, InterruptedError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._emit("warning", f"Phase 1.5 全书统筹调用失败，降级执行确定性去重：{exc}")
+            payload = None
+
+        report = state.consolidate_glossary(
+            payload,
+            overwrite_style_profile=overwrite_style_profile,
+        )
+        self._save_consolidation_done(state.work_dir, report)
+        return report
 
     def _extract_chapter_glossary(
         self,
@@ -436,10 +539,17 @@ class TranslationRunner:
             and bool(search_cfg.get("enabled", True))
         )
 
-        if enable_extract and chapters:
+        enable_consolidation = mode != "fast" and bool(pipe_cfg.get("enable_book_consolidation", True))
+        story_chapters = [ch for ch in chapters if not is_non_story_chapter(ch)]
+        had_preexisting_style_profile = state.has_style_profile()
+        newly_extracted = False
+        term_candidates_by_jp: dict[str, list[str]] = {}
+        style_candidates: list[dict[str, Any]] = []
+
+        if enable_extract and story_chapters:
             done_hrefs = self._load_extract_done(state.work_dir)
             pending_chapters: list[ChapterDoc] = []
-            for ch in chapters:
+            for ch in story_chapters:
                 if ch.href in done_hrefs:
                     continue
                 cache = state.load_chapter_cache(ch.href)
@@ -451,7 +561,7 @@ class TranslationRunner:
             if pending_chapters:
                 self._emit(
                     "phase",
-                    f"Phase 1/2：并发扫描 {len(pending_chapters)} 章抽取角色与专有名词…",
+                    f"Phase 1/2：并发扫描 {len(pending_chapters)} 个正文章节抽取角色与专有名词…",
                 )
                 temp_extract = get_temperature(self.cfg, "extract", 0.1)
                 workers = max(1, min(concurrency, len(pending_chapters)))
@@ -472,9 +582,25 @@ class TranslationRunner:
                     for fut, ch in fut_map.items():
                         try:
                             for extracted in fut.result():
-                                state.merge_extracted_glossary(extracted)
+                                if isinstance(extracted, dict):
+                                    if isinstance(extracted.get("style_profile"), dict):
+                                        style_candidates.append(extracted["style_profile"])
+                                    for t_jp, t_val in (extracted.get("terms") or {}).items():
+                                        zh_cand = (
+                                            t_val.strip()
+                                            if isinstance(t_val, str)
+                                            else str((t_val or {}).get("zh_name") or "").strip()
+                                            if isinstance(t_val, dict)
+                                            else ""
+                                        )
+                                        if t_jp and zh_cand:
+                                            bucket = term_candidates_by_jp.setdefault(str(t_jp), [])
+                                            if zh_cand not in bucket:
+                                                bucket.append(zh_cand)
+                                state.merge_extracted_glossary(extracted, chapter_href=ch.href)
                             done_hrefs.add(ch.href)
                             self._save_extract_done(state.work_dir, done_hrefs)
+                            newly_extracted = True
                         except (_RunStopped, InterruptedError):
                             self._abort_event.set()
                             for f in fut_map:
@@ -486,6 +612,21 @@ class TranslationRunner:
                                 f.cancel()
                             raise
 
+            if enable_consolidation and (
+                force_extract or newly_extracted or not self._load_consolidation_done(state.work_dir)
+            ):
+                temp_extract = get_temperature(self.cfg, "extract", 0.1)
+                term_conflicts = {k: v for k, v in term_candidates_by_jp.items() if len(v) >= 2}
+                self._run_phase15_consolidate(
+                    story_chapters=story_chapters,
+                    state=state,
+                    book_title=book_title,
+                    temp_extract=temp_extract,
+                    overwrite_style_profile=not had_preexisting_style_profile,
+                    term_conflicts=term_conflicts,
+                    style_candidates=style_candidates,
+                )
+
         self._check_pause_stop()
 
         if enable_lore:
@@ -496,6 +637,7 @@ class TranslationRunner:
                 llm_client=self.llm,
                 lore_model=self.models["lore"],
                 state=state,
+                stop_event=self._cancel_signal,
             )
             try:
                 book_meta = state.glossary.get("book_meta") or {}
@@ -536,11 +678,13 @@ class TranslationRunner:
                     searcher.close()
 
     def _translation_pass(
-        self, stage: str, model: str, temperature: float, chapter_href: str,
-        paragraphs: list[ParagraphItem], cache: dict[str, dict[str, Any]], state: WorkState,
-        build_prompt: Callable[[list[ParagraphItem]], tuple[str, str]],
+        self, stage: str, model: str, temperature: float,
+        chapter: ChapterDoc, paragraphs: list[ParagraphItem],
+        previous: list[tuple[str, str]], cache: dict[str, dict[str, Any]], state: WorkState,
+        build_prompt: Callable[[list[ParagraphItem], list[str], list[str], list[str]], tuple[str, str]],
+        *, next_paragraphs: list[ParagraphItem] | None = None, _depth: int = 0,
     ) -> dict[str, str]:
-        """Retry only absent/invalid paragraph values and checkpoint the valid ones."""
+        """Retry absent/invalid paragraphs with fresh local context and bisect on truncation/stalls."""
         field_name = "polished" if stage == "polish" else stage
         result: dict[str, str] = {}
         punct_cfg = self.cfg.get("punctuation", {})
@@ -549,19 +693,85 @@ class TranslationRunner:
             if isinstance(value, str) and clean_punctuation(value, punct_cfg):
                 result[p.pid] = value
 
-        attempts = 1 + max(0, int(self.cfg.get("pipeline", {}).get("max_retries", 3)))
+        chapter_pos_by_pid = {p.pid: idx for idx, p in enumerate(chapter.paragraphs)}
+        pipe_cfg = self.cfg.get("pipeline", {})
+        ctx_limit = max(0, int(pipe_cfg.get("context_window_paragraphs", 8)))
+        lookahead_limit = max(0, int(pipe_cfg.get("lookahead_paragraphs", 3)))
+        attempts = 1 + max(0, int(pipe_cfg.get("max_retries", 3)))
+
+        def _bisect_missing(missing_rows: list[ParagraphItem], reason: str) -> None:
+            mid = len(missing_rows) // 2
+            self._emit(
+                "warning",
+                f"{chapter.href} / {stage} {reason}，自动二分拆批（{len(missing_rows)} -> {mid}+{len(missing_rows) - mid} 段）",
+                chapter_index=chapter.index,
+                chapter_href=chapter.href,
+            )
+            left_res = self._translation_pass(
+                stage, model, temperature, chapter, missing_rows[:mid], previous, cache, state,
+                build_prompt, next_paragraphs=next_paragraphs, _depth=_depth + 1,
+            )
+            result.update(left_res)
+            right_res = self._translation_pass(
+                stage, model, temperature, chapter, missing_rows[mid:], previous, cache, state,
+                build_prompt, next_paragraphs=next_paragraphs, _depth=_depth + 1,
+            )
+            result.update(right_res)
+
         for attempt in range(attempts):
             missing = [p for p in paragraphs if p.pid not in result]
             if not missing:
                 break
             self._check_pause_stop()
-            system, prompt = build_prompt(missing)
-            if attempt:
-                prompt += "\n上次响应有缺段或空值。本次只补齐上列段落，每个值均须为非空译文字符串。"
-            reply = self.llm.chat_json(
-                model=model, system_prompt=system, user_prompt=prompt, temperature=temperature,
-                stop_event=self._cancel_signal,
+            first_pos = chapter_pos_by_pid.get(missing[0].pid, 0)
+            last_end = chapter_pos_by_pid.get(missing[-1].pid, first_pos) + 1
+            ctx_jp, ctx_zh = paragraph_context(
+                chapter.paragraphs, cache, first_pos, ctx_limit, previous, stage_field=field_name,
             )
+            ctx_after = paragraph_lookahead(
+                chapter.paragraphs, last_end, lookahead_limit, next_paragraphs,
+            )
+            system, prompt = build_prompt(missing, ctx_jp, ctx_zh, ctx_after)
+            if attempt:
+                missing_set = {m.pid for m in missing}
+                seen_jp = set(ctx_jp)
+                anchors: list[str] = []
+                for row in missing[1:]:
+                    row_pos = chapter_pos_by_pid.get(row.pid, 0)
+                    if row_pos <= 0:
+                        continue
+                    prev_p = chapter.paragraphs[row_pos - 1]
+                    if prev_p.pid in missing_set or prev_p.text in seen_jp:
+                        continue
+                    prev_entry = cache.get(prev_p.pid) or {}
+                    prev_zh = (
+                        result.get(prev_p.pid)
+                        or prev_entry.get("final")
+                        or prev_entry.get(field_name)
+                    )
+                    if prev_zh:
+                        anchors.append(f"- 上句日文：{prev_p.text}\n  已译中文：{prev_zh}")
+                        seen_jp.add(prev_p.text)
+                        if len(anchors) >= 6:
+                            break
+                if anchors:
+                    prompt += "\n【补译段落紧邻前文参考（仅作衔接，切勿输出这些已译段）】\n" + "\n".join(anchors)
+                prompt += "\n上次响应有缺段或空值。本次只补齐上列段落，每个值均须为非空译文字符串。"
+            try:
+                reply = self.llm.chat_json(
+                    model=model, system_prompt=system, user_prompt=prompt, temperature=temperature,
+                    stop_event=self._cancel_signal,
+                )
+            except (_RunStopped, InterruptedError):
+                raise
+            except (LLMTruncatedError, ValueError, RuntimeError) as exc:
+                is_split_worthy = isinstance(exc, (LLMTruncatedError, ValueError)) or (
+                    "Failed to parse valid JSON" in str(exc)
+                )
+                if is_split_worthy and len(missing) > 1 and _depth < 4:
+                    _bisect_missing(missing, "输出截断或 JSON 解析失败")
+                    break
+                raise
             with self._lock:
                 if stage == "draft":
                     self.draft_calls += 1
@@ -570,17 +780,21 @@ class TranslationRunner:
                 else:
                     self.fused_calls += 1
             updates = {}
-            for p in missing:
-                value = reply.get(p.pid)
-                if isinstance(value, str) and clean_punctuation(value, punct_cfg):
-                    result[p.pid] = value.strip()
-                    updates[p.pid] = {"jp": p.text, field_name: result[p.pid]}
+            if isinstance(reply, dict):
+                for p in missing:
+                    value = reply.get(p.pid)
+                    if isinstance(value, str) and clean_punctuation(value, punct_cfg):
+                        result[p.pid] = value.strip()
+                        updates[p.pid] = {"jp": p.text, field_name: result[p.pid]}
             if updates:
-                cache.update(state.update_chapter_cache(chapter_href, updates, only_unfinished=True))
+                cache.update(state.update_chapter_cache(chapter.href, updates, only_unfinished=True))
+            elif attempt >= 1 and attempt + 1 < attempts and len(missing) > 1 and _depth < 4:
+                _bisect_missing(missing, "连续重试无新段落成功")
+                break
         missing_ids = [p.pid for p in paragraphs if p.pid not in result]
         if missing_ids:
             raise RuntimeError(
-                f"{chapter_href} / {stage} 缺少有效译文：{', '.join(missing_ids)}。"
+                f"{chapter.href} / {stage} 缺少有效译文：{', '.join(missing_ids)}。"
                 "已保存有效段落，可从断点继续。"
             )
         return result
@@ -589,6 +803,9 @@ class TranslationRunner:
         self, chapter: ChapterDoc, batch: list[ParagraphItem], position: int,
         state: WorkState, cache: dict[str, dict[str, Any]], mode: str,
         previous: list[tuple[str, str]],
+        next_paragraphs: list[ParagraphItem] | None = None,
+        *,
+        include_skeleton_fallback: bool = False,
     ) -> dict[str, str]:
         pipe = self.cfg.get("pipeline", {})
         style = self.cfg.get("style", {})
@@ -596,29 +813,49 @@ class TranslationRunner:
         ctx_jp, ctx_zh = paragraph_context(
             chapter.paragraphs, cache, position, int(pipe.get("context_window_paragraphs", 8)), previous,
         )
-        source = "\n".join([*ctx_jp, *(p.text for p in batch)])
-        glossary = self._format_glossary_adaptive(state, source)
-        summaries = state.format_recent_summaries(up_to_href=chapter.href, relevant_text=source) if mode != "fast" else ""
+        ctx_after = paragraph_lookahead(
+            chapter.paragraphs, position + len(batch), int(pipe.get("lookahead_paragraphs", 3)), next_paragraphs,
+        )
+        source = "\n".join([*ctx_jp, *(p.text for p in batch), *ctx_after])
+        glossary = self._format_glossary_adaptive(state, source, chapter_href=chapter.href)
+        summaries = (
+            state.format_recent_summaries(
+                up_to_href=chapter.href,
+                relevant_text=source,
+                include_skeleton_fallback=include_skeleton_fallback,
+            )
+            if mode != "fast"
+            else ""
+        )
         temp_draft = get_temperature(self.cfg, "draft", 0.25)
         temp_polish = get_temperature(self.cfg, "polish", 0.45)
         if mode == "precision":
             _, voice, _ = resolve_style_preset(style)
             draft = self._translation_pass(
-                "draft", self.models["draft"], temp_draft, chapter.href, batch, cache, state,
-                lambda rows: build_draft_prompts(rows, glossary, summaries, ctx_zh, voice, ctx_jp),
+                "draft", self.models["draft"], temp_draft, chapter, batch, previous, cache, state,
+                lambda rows, c_jp, c_zh, c_after: build_draft_prompts(
+                    rows, glossary, summaries, c_zh, voice, c_jp, context_after_jp=c_after,
+                ),
+                next_paragraphs=next_paragraphs,
             )
             polished = draft
             if pipe.get("enable_polish", True):
                 polished = self._translation_pass(
-                    "polish", self.models["polish"], temp_polish, chapter.href, batch, cache, state,
-                    lambda rows: build_polish_prompts(rows, draft, glossary, ctx_zh, style, summaries, ctx_jp),
+                    "polish", self.models["polish"], temp_polish, chapter, batch, previous, cache, state,
+                    lambda rows, c_jp, c_zh, c_after: build_polish_prompts(
+                        rows, draft, glossary, c_zh, style, summaries, c_jp, context_after_jp=c_after,
+                    ),
+                    next_paragraphs=next_paragraphs,
                 )
         else:
             fused_model = self.models["draft"] if mode == "fast" else self.models["polish"]
             draft = self._translation_pass(
                 "fused", fused_model, temp_draft if mode == "fast" else temp_polish,
-                chapter.href, batch, cache, state,
-                lambda rows: build_fused_translate_prompts(rows, glossary, summaries, ctx_jp, ctx_zh, style),
+                chapter, batch, previous, cache, state,
+                lambda rows, c_jp, c_zh, c_after: build_fused_translate_prompts(
+                    rows, glossary, summaries, c_jp, c_zh, style, context_after_jp=c_after,
+                ),
+                next_paragraphs=next_paragraphs,
             )
             polished = draft
 
@@ -630,10 +867,11 @@ class TranslationRunner:
             if mode == "precision" or critic_mode == "all":
                 review = list(final)
             else:
-                review = needs_critic_review(batch, final, glossary=state)
+                review = needs_critic_review(batch, final, glossary=state, confirmed_only=False)
         if review:
             self._check_pause_stop()
-            names = glossary_pairs(state, confirmed_only=True)
+            # Keep Critic concern generation aligned with needs_critic_review's glossary scope.
+            names = glossary_pairs(state, confirmed_only=False)
             source_by_pid = {p.pid: p.text for p in batch}
             qa_concerns: dict[str, list[str]] = {}
             style_concerns: dict[str, list[str]] = {}
@@ -648,24 +886,43 @@ class TranslationRunner:
                 prompt_concerns[p.pid] = [*qa_list, *style_list]
             system, prompt = build_critic_prompts(
                 batch, final, glossary, style, recent_summaries=summaries, context_jp=ctx_jp,
-                context_zh=ctx_zh, review_pids=review, concerns=prompt_concerns,
+                context_zh=ctx_zh, context_after_jp=ctx_after, review_pids=review, concerns=prompt_concerns,
             )
-            response = self.llm.chat_json(
-                model=self.models["critic"], system_prompt=system, user_prompt=prompt,
-                temperature=get_temperature(self.cfg, "critic", 0.22), stop_event=self._cancel_signal,
-            )
-            with self._lock:
-                self.critic_calls += 1
-            fixes = response.get("fixes")
+            try:
+                response = self.llm.chat_json(
+                    model=self.models["critic"], system_prompt=system, user_prompt=prompt,
+                    temperature=get_temperature(self.cfg, "critic", 0.22), stop_event=self._cancel_signal,
+                )
+            except (_RunStopped, InterruptedError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._emit(
+                    "warning",
+                    f"终审调用失败，保留润色定稿（{chapter.href}）：{exc}",
+                    chapter_index=chapter.index,
+                    chapter_href=chapter.href,
+                )
+                response = {}
+            else:
+                with self._lock:
+                    self.critic_calls += 1
+            fixes = response.get("fixes") if isinstance(response, dict) else None
             if isinstance(fixes, dict):
                 for pid in review:
                     value = fixes.get(pid)
                     if isinstance(value, str) and (cleaned := clean_punctuation(value, punct)):
                         original = source_by_pid[pid]
-                        after = {i.reason for i in check_paragraph_qa(chapter.href, pid, cleaned, original, names)}
-                        if not after.issubset(qa_concerns[pid]):
-                            continue
-                        if not qa_concerns[pid] and len(collect_style_hints(cleaned, original)) > len(style_concerns[pid]):
+                        after_qa = [
+                            i.reason
+                            for i in check_paragraph_qa(chapter.href, pid, cleaned, original, names)
+                        ]
+                        after_style_n = len(collect_style_hints(cleaned, original))
+                        if not critic_fix_is_acceptable(
+                            qa_concerns[pid],
+                            after_qa,
+                            len(style_concerns[pid]),
+                            after_style_n,
+                        ):
                             continue
                         final[pid] = cleaned
         updates = {
@@ -677,6 +934,8 @@ class TranslationRunner:
         return {p.pid: cache[p.pid]["final"] for p in batch}
 
     def _summarize_chapter(self, chapter: ChapterDoc, cache: dict[str, dict[str, Any]], state: WorkState) -> None:
+        if is_non_story_chapter(chapter):
+            return
         text = "\n".join(cache[p.pid]["final"] for p in chapter.paragraphs)
         notes = ""
         for window in split_text_for_extraction(text, window_chars=16000, overlap_chars=0):
@@ -688,7 +947,15 @@ class TranslationRunner:
             ).strip()
             if not notes:
                 raise RuntimeError(f"{chapter.href} 的章节摘要为空。译文已保存，可重试摘要。")
-        state.record_chapter_summary(chapter.href, notes)
+        clean_summary, dynamics = parse_chapter_summary_response(notes)
+        state.record_chapter_summary(chapter.href, clean_summary)
+        state.record_chapter_dynamics(
+            chapter.href,
+            address_shifts=dynamics.get("address_shifts"),
+            recurring_quotes=dynamics.get("recurring_quotes"),
+            new_characters=dynamics.get("new_characters"),
+            new_terms=dynamics.get("new_terms"),
+        )
 
     def run_chapters(
         self, chapters: list[ChapterDoc], state: WorkState, *, book_title: str = "",
@@ -702,13 +969,20 @@ class TranslationRunner:
             mode = "turbo"
         concurrency = max(1, int(concurrency_override or pipe.get("concurrency", 6)))
         use_summaries = mode != "fast" and bool(pipe.get("enable_chapter_summary", True))
+        parallel_continuity = mode != "fast" and bool(pipe.get("parallel_chapter_continuity", False))
         limit = max(0, int(pipe.get("context_window_paragraphs", 8)))
         spine = book_chapters if book_chapters is not None else chapters
         state.set_chapter_order([ch.href for ch in spine])
-        predecessor = {right.href: left for left, right in zip(spine, spine[1:])}
+        predecessor: dict[str, ChapterDoc] = {}
+        last_story_ch: ChapterDoc | None = None
+        for ch in spine:
+            if last_story_ch is not None:
+                predecessor[ch.href] = last_story_ch
+            if not is_non_story_chapter(ch):
+                last_story_ch = ch
         self._reset_counters()
         self._total_chapters = len(chapters)
-        chunk_max_chars = int(pipe.get("chunk_max_chars", 1600))
+        chunk_max_chars = int(pipe.get("chunk_max_chars", 1200))
         chunk_max_paras = int(pipe.get("chunk_max_paragraphs", 0)) or None
         chunks = {
             ch.href: chunk_paragraphs(ch.paragraphs, chunk_max_chars, chunk_max_paras)
@@ -731,15 +1005,28 @@ class TranslationRunner:
         )
         if extract_only:
             return {}
-        workers = 1 if use_summaries else min(concurrency, max(1, len(chapters)))
-        if use_summaries and concurrency > 1:
+        workers = (
+            min(concurrency, max(1, len(chapters)))
+            if (parallel_continuity or not use_summaries)
+            else 1
+        )
+        if parallel_continuity and workers > 1:
             self._emit(
                 "phase",
-                f"正文按章连贯精译（待译 {pending} 块；已开启跨章摘要衔接，关闭可启用 {concurrency} 并发多章提速）。",
+                f"正文并发连贯精译（待译 {pending} 块，{workers} 并发携带全书叙事骨架与前章大纲/衔接参考）。",
+            )
+        elif use_summaries and concurrency > 1:
+            self._emit(
+                "phase",
+                f"正文按章连贯精译（待译 {pending} 块；已开启跨章摘要衔接，开启并行连贯或关闭摘要可启用 {concurrency} 并发多章提速）。",
             )
         else:
             self._emit("phase", f"正文按段衔接，待译 {pending} 块，同时处理 {workers} 章。")
-        summarized = {s["href"] for s in state.glossary["chapter_summaries"] if s["summary"]}
+        summarized = {
+            s["href"]
+            for s in state.glossary["chapter_summaries"]
+            if s.get("summary") and not s.get("stale")
+        }
 
         def translate_chapter(ch: ChapterDoc) -> None:
             self._inc_worker(1)
@@ -748,10 +1035,19 @@ class TranslationRunner:
                 cache = caches[ch.href]
                 previous: list[tuple[str, str]] = []
                 prior = predecessor.get(ch.href)
-                if use_summaries and prior and limit:
+                if (use_summaries or parallel_continuity) and prior and limit and not is_non_story_chapter(ch):
                     prior_cache = state.load_chapter_cache(prior.href)
-                    previous = [(p.text, (prior_cache.get(p.pid) or {}).get("final") or "（此段暂无定稿）")
-                                for p in prior.paragraphs[-limit:]]
+                    has_prior_zh = any((prior_cache.get(p.pid) or {}).get("final") for p in prior.paragraphs[-limit:])
+                    if has_prior_zh:
+                        previous = [
+                            (p.text, (prior_cache.get(p.pid) or {}).get("final") or "（此段暂无定稿）")
+                            for p in prior.paragraphs[-limit:]
+                        ]
+                    elif parallel_continuity:
+                        previous = [
+                            (p.text, "（前章并行翻译中，此段仅作日文衔接参考）")
+                            for p in prior.paragraphs[-limit:]
+                        ]
                 position = 0
                 changed = False
                 for idx, chunk in enumerate(chunks[ch.href], 1):
@@ -769,7 +1065,11 @@ class TranslationRunner:
                         while end < len(chunk) and not (cache.get(chunk[end].pid) or {}).get("final"):
                             end += 1
                         batch = chunk[offset:end]
-                        final = self._translate_batch(ch, batch, start + offset, state, cache, mode, previous)
+                        # Keep lookahead intra-chapter so chapter-end cliffhangers never leak next-chapter spoilers.
+                        final = self._translate_batch(
+                            ch, batch, start + offset, state, cache, mode, previous, next_paragraphs=None,
+                            include_skeleton_fallback=parallel_continuity,
+                        )
                         last_para = batch[-1]
                         last_final = final[last_para.pid]
                         offset = end
@@ -781,7 +1081,12 @@ class TranslationRunner:
                         self._emit("chunk", f"第 {ch.index} 章第 {idx} 块完成", chapter_index=ch.index,
                                    chapter_href=ch.href, sample_jp=last_para.text[:160], sample_zh=last_final[:160])
 
-                if use_summaries and ch.paragraphs and (changed or ch.href not in summarized):
+                if (
+                    use_summaries
+                    and ch.paragraphs
+                    and not is_non_story_chapter(ch)
+                    and (changed or ch.href not in summarized)
+                ):
                     self._summarize_chapter(ch, cache, state)
                 if changed:
                     self._emit("chapter", f"第 {ch.index} 章翻译完成", chapter_index=ch.index, chapter_href=ch.href)
@@ -965,6 +1270,8 @@ class TranslationRunner:
                     bilingual=bilingual,
                     target_lang=target_lang,
                 )
+
+        all_issues.extend(audit_book_consistency(selected_docs, final_maps, glossary=state))
 
         self._emit("phase", f"正在生成输出文件：{out_p.name}")
         if source_type == "epub":

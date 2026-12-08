@@ -17,9 +17,10 @@ You may drive the workflow through either:
 
 | Stage | MCP Tool (`sumiwataru`) | Agent CLI (`python translate_epub.py agent ...`) |
 | --- | --- | --- |
-| 1. Init book | `init_book` | `agent init <input_path> [-w <work_dir>] [--preset <id>] [--bilingual] [--no-strip-furigana] [--chunk-max-chars 1600] [--chunk-max-paragraphs 0]` |
+| 1. Init book | `init_book` | `agent init <input_path> [-w <work_dir>] [--preset <id>] [--bilingual] [--no-strip-furigana] [--chunk-max-chars 1200] [--chunk-max-paragraphs 0]` |
+| 1b. Pre-scan entities | `scan_book_entities` | `agent scan-entities -w <work_dir> [--top-k 30]` |
 | 2. Official lore lookup | `lookup_official_lore` | `agent lookup-lore -w <work_dir> [--terms ...] [--terms-json <json>] [--max-workers 6]` |
-| 2b. Lock glossary | `update_glossary` | `agent update-glossary -w <work_dir> [--characters-json <json\|path>] [--terms-json <json\|path>] [--style-profile-json <json\|path>] [--no-lock]` |
+| 2b. Lock glossary | `update_glossary` | `agent update-glossary -w <work_dir> [--characters-json <json\|path>] [--terms-json <json\|path>] [--style-profile-json <json\|path>] [--narrative-skeleton-json <json\|path>] [--no-lock]` |
 | 3a. Fetch chunk | `get_next_translation_batch` | `agent next -w <work_dir> [--batch-chunks 1] [--chapter-href <href>]` |
 | 3b. Submit chunk | `submit_translation_batch` | `agent submit -w <work_dir> --chapter-href <href> (--translations <json\|-> \| --translations-file <path\|->) [--summary <text> \| --summary-file <path>]` |
 | 4a. Check status | `get_book_status` | `agent status -w <work_dir>` |
@@ -39,10 +40,10 @@ Available literary style presets (`--preset`): `lucid_grace` (default, 清澄灵
 ### Step 2 — Extract Glossary & Verify Official Lore FIRST
 **Never invent character names, book titles, or established fantasy terms before checking official sources.**
 
-1. Inspect the extracted chapter JSON files under `<work_dir>/chapters/` (or sample early/key chapters) to identify:
-   - **Book Style Profile (`style_profile`)**: genre & atmosphere (`genre_tone`), main POV & monologue voice (`narrative_pov`), dialogue/banter rhythm (`dialogue_rhythm`), mutual address rules (`address_rules`), and recurring motifs or wordplay (`motifs_and_wordplay`).
-   - **Characters**: Japanese name, common short names/nicknames (`aliases`, e.g. `愛川素直` -> `["素直", "愛川"]`), probable gender, first-person pronoun (`俺` / `僕` / `私` / `あたし`), speech style/tone, and honorific/relationship notes.
-   - **Uncertain terms**: skills, magic, items, titles, organizations, places, katakana coinages, and the book title itself.
+1. Run `scan_book_entities` (or `agent scan-entities -w <work_dir>`) first to quickly surface ranked `character_candidates`, `term_candidates`, `first_person_pronouns`, `non_story_chapters` (`toc`/`caution`/`colophon`/`reference`), and opening `chapter_samples` (also inspect chapter JSONs if needed) to identify:
+   - **Book Style Profile (`style_profile`)**: genre & atmosphere (`genre_tone`), main POV & monologue voice (`narrative_pov`), dialogue/banter rhythm (`dialogue_rhythm`), mutual address rules (`address_rules`), and recurring motifs or wordplay (`motifs_and_wordplay`). Do not start story translation while `style_profile_missing` / warnings are active.
+   - **Characters**: Japanese name, common short names/nicknames (`aliases`, e.g. `愛川素直` -> `["素直", "愛川"]`), probable gender, first-person pronoun (`俺` / `僕` / `私` / `あたし`), speech style/tone, and honorific/relationship notes (use `relationship_stages` for later-chapter shifts so early chapters stay spoiler-free).
+   - **Uncertain terms & optional `narrative_skeleton`**: skills, magic, items, titles, organizations, places, katakana coinages, the book title itself, plus chapter POV shifts / foreshadowing items / recurring quotes.
 2. Seed uncertain entries or pass candidate lists into `lookup_official_lore` (or `agent lookup-lore -w <work_dir>`). This concurrently queries **Bangumi** (novel + anime character fallback), **Wikipedia (`ja -> zh` langlinks & `zhwiki` with `variant=zh-cn`)**, **Moegirlpedia**, and **Bing/DuckDuckGo** and caches results in `lore_cache.json`.
 3. If any key work title or character returns `not_found` and you have your own web-search tool, run a quick web search (`"<book_title>" "<jp_term>" 中文 译名`) to verify whether a licensed publisher or anime/wiki translation already exists.
 4. Only fall back to creative Chinese naming when no official or widely accepted translation exists.
@@ -52,10 +53,11 @@ Available literary style presets (`--preset`): `lucid_grace` (default, 清澄灵
 Loop until `get_next_translation_batch` returns `done: true` (`has_more: false`):
 
 1. **Fetch batch**: Call `get_next_translation_batch` (`batch_chunks: 1` or `2` depending on context size). Notice the payload already provides:
-   - `paragraphs`: list of `{pid, text, tag_name, has_inline_markup}` (scene-bounded chunks, ~26–35 paragraphs each)
-   - `glossary_text`: whole-book `style_profile` + locked character voice sheets (with alias/short-name recall) and terms
+   - `paragraphs`: list of `{pid, text, tag_name, has_inline_markup, scene_break_before}` (scene-bounded chunks, ~20–25 paragraphs each)
+   - `glossary_text`: whole-book `style_profile` + tiered character voice sheets (full cards for active cast + compact quick-ref for remaining cast/locked terms)
    - `recent_summaries` includes the three most recent available summaries and up to two earlier matches for returning characters or terms. Use the viewpoint character's knowledge at the time of the scene.
    - `context_before_jp` / `context_before_zh` pair up to 8 preceding paragraphs in reading order, including the previous chapter's ending. Use them to resolve a speaker change, a change of address, or a recurring phrase.
+   - `context_after_jp` provides up to 3 read-only following Japanese paragraphs (never translate or output them) to anticipate trailing speaker reveals or tone shifts.
    - `style`: active preset principles and contrastive (`日文 / 避坑 / 活译`) few-shot examples
    - `expected_output_schema.required_pids` and `is_last_chunk_of_chapter`
 2. **Translate with quality and fidelity** (default **清澄灵气流 `lucid_grace` — 简·信·达·雅 × 轻小说在场感**):

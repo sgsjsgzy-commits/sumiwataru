@@ -61,13 +61,13 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 },
                 "chunk_max_chars": {
                     "type": "integer",
-                    "default": 1600,
+                    "default": 1200,
                     "description": "Maximum Japanese characters per translation batch chunk.",
                 },
                 "chunk_max_paragraphs": {
                     "type": "integer",
                     "default": 0,
-                    "description": "Optional max paragraphs per chunk (0 = auto-derived from chunk_max_chars, ~35).",
+                    "description": "Optional max paragraphs per chunk (0 = auto-derived from chunk_max_chars, ~25).",
                 },
             },
             "required": ["input_path"],
@@ -77,7 +77,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "get_book_status",
         "description": (
             "Return translation progress, chapter completion counts, glossary stats, "
-            "and QA summary for a book workspace."
+            "style_profile guardrail status, and QA summary for a book workspace."
         ),
         "inputSchema": {
             "type": "object",
@@ -85,6 +85,29 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "work_dir": {
                     "type": "string",
                     "description": "Book workspace directory created by init_book.",
+                },
+            },
+            "required": ["work_dir"],
+        },
+    },
+    {
+        "name": "scan_book_entities",
+        "description": (
+            "Fast local whole-book entity & POV pre-scanner: classifies story vs non-story pages "
+            "(toc/caution/colophon/reference), ranks frequent character/term candidates, reports "
+            "first-person pronoun distribution, provides opening story samples, and flags missing style_profile."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_dir": {
+                    "type": "string",
+                    "description": "Book workspace directory created by init_book.",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "default": 30,
+                    "description": "Maximum ranked candidates to return per category (5-100).",
                 },
             },
             "required": ["work_dir"],
@@ -162,6 +185,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                     "description": "Optional whole-book narrative style profile (genre_tone, narrative_pov, dialogue_rhythm, address_rules, motifs_and_wordplay).",
                     "additionalProperties": True,
                 },
+                "narrative_skeleton": {
+                    "type": "object",
+                    "description": "Optional whole-book narrative skeleton (chapters POV/outlines, foreshadowing_items, recurring_quotes, address_shifts).",
+                    "additionalProperties": True,
+                },
                 "lock": {
                     "type": "boolean",
                     "default": True,
@@ -225,6 +253,16 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional concise Chinese chapter summary (submit when finishing a chapter).",
                 },
+                "reject_hard_qa": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, reject paragraphs with hard QA defects instead of committing them to final.",
+                },
+                "chapter_updates": {
+                    "type": "object",
+                    "description": "Optional post-chapter dynamic ledger updates (address_shifts, recurring_quotes, new_characters, new_terms).",
+                    "additionalProperties": True,
+                },
             },
             "required": ["work_dir", "chapter_href", "translations"],
         },
@@ -268,11 +306,15 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             preset=args.get("preset", "lucid_grace"),
             strip_furigana=bool(args.get("strip_furigana", True)),
             bilingual=bool(args.get("bilingual", False)),
-            chunk_max_chars=int(args.get("chunk_max_chars", 1600)),
+            chunk_max_chars=int(args.get("chunk_max_chars", 1200)),
             chunk_max_paragraphs=int(args.get("chunk_max_paragraphs", 0)),
         ),
         "get_book_status": lambda args: agent_workflow.get_workflow_status(
             work_dir=args["work_dir"],
+        ),
+        "scan_book_entities": lambda args: agent_workflow.scan_book_entities(
+            work_dir=args["work_dir"],
+            top_k=int(args.get("top_k", 30)),
         ),
         "lookup_official_lore": lambda args: agent_workflow.lookup_official_lore(
             work_dir=args["work_dir"],
@@ -285,6 +327,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             terms=args.get("terms"),
             lock=bool(args.get("lock", True)),
             style_profile=args.get("style_profile"),
+            narrative_skeleton=args.get("narrative_skeleton"),
         ),
         "get_next_translation_batch": lambda args: agent_workflow.get_next_batch(
             work_dir=args["work_dir"],
@@ -296,6 +339,8 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             chapter_href=args["chapter_href"],
             translations=args["translations"],
             summary=args.get("summary"),
+            reject_hard_qa=bool(args.get("reject_hard_qa", False)),
+            chapter_updates=args.get("chapter_updates"),
         ),
         "pack_translated_book": lambda args: agent_workflow.pack_translated_book(
             work_dir=args["work_dir"],

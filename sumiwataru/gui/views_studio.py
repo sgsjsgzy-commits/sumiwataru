@@ -442,13 +442,16 @@ class StudioView(QWidget):
         self.chk_web_lore.setChecked(bool(pipe_cfg.get("enable_web_lore_search", True)))
         self.chk_strip_ruby = QCheckBox("剥离假名注音 (<ruby>/<rt>)")
         self.chk_strip_ruby.setChecked(bool(epub_cfg.get("strip_furigana", True)))
-        self.chk_chapter_summary = QCheckBox("跨章连贯摘要（关闭可启用多章并发加速）")
+        self.chk_chapter_summary = QCheckBox("跨章连贯摘要")
         self.chk_chapter_summary.setChecked(bool(pipe_cfg.get("enable_chapter_summary", True)))
+        self.chk_parallel_continuity = QCheckBox("多章并行连贯（携全书骨架提速）")
+        self.chk_parallel_continuity.setChecked(bool(pipe_cfg.get("parallel_chapter_continuity", False)))
         toggles_grid.addWidget(self.chk_bilingual, 0, 0)
         toggles_grid.addWidget(self.chk_horizontal, 0, 1)
         toggles_grid.addWidget(self.chk_web_lore, 1, 0)
         toggles_grid.addWidget(self.chk_strip_ruby, 1, 1)
-        toggles_grid.addWidget(self.chk_chapter_summary, 2, 0, 1, 2)
+        toggles_grid.addWidget(self.chk_chapter_summary, 2, 0)
+        toggles_grid.addWidget(self.chk_parallel_continuity, 2, 1)
         opts_l.addLayout(toggles_grid)
 
         opts_l.addWidget(QLabel("自定义附加文风 / 译法要求（可选）:"))
@@ -876,6 +879,7 @@ class StudioView(QWidget):
                 "concurrency": int(self.conc_spin.value()),
                 "enable_web_lore_search": self.chk_web_lore.isChecked(),
                 "enable_chapter_summary": self.chk_chapter_summary.isChecked(),
+                "parallel_chapter_continuity": self.chk_parallel_continuity.isChecked(),
                 "critic_mode": critic_mode,
                 "enable_critic": critic_mode != "off",
             },

@@ -120,8 +120,14 @@ def _build_agent_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="保留日文假名注音（默认自动剥离 <rt>/<rp>）",
     )
-    p_init.add_argument("--chunk-max-chars", type=int, default=1600, help="单分块最大日文字符数")
+    p_init.add_argument("--chunk-max-chars", type=int, default=1200, help="单分块最大日文字符数")
     p_init.add_argument("--chunk-max-paragraphs", type=int, default=0, help="单分块最大段落数（0 为自动折算）")
+
+    # scan-entities
+    p_scan = sub.add_parser("scan-entities", help="本地快速预扫全书候选人物、术语、第一人称视角与非正文页")
+    p_scan.add_argument("work_dir_pos", nargs="?", default=None, help="工作区目录")
+    p_scan.add_argument("-w", "--work-dir", type=Path, default=None, help="工作区目录")
+    p_scan.add_argument("--top-k", type=int, default=30, help="每类返回的最大候选条目数")
 
     # lookup-lore
     p_lore = sub.add_parser("lookup-lore", help="联网检索官方中文人名/书名/专有名词")
@@ -138,6 +144,7 @@ def _build_agent_parser() -> argparse.ArgumentParser:
     p_gloss.add_argument("--characters-json", type=str, default=None, help="角色表 JSON 字符串或路径")
     p_gloss.add_argument("--terms-json", type=str, default=None, help="术语表 JSON 字符串或路径")
     p_gloss.add_argument("--style-profile-json", type=str, default=None, help="全书文体定调档案 JSON 字符串或路径")
+    p_gloss.add_argument("--narrative-skeleton-json", type=str, default=None, help="全书叙事骨架 JSON 字符串或路径")
     p_gloss.add_argument("--no-lock", action="store_true", help="写入时不锁定条目")
 
     # next
@@ -194,6 +201,11 @@ def _run_agent(argv: list[str]) -> int:
 
         work_dir = _resolve_work_dir(args)
 
+        if args.agent_cmd == "scan-entities":
+            res = agent_workflow.scan_book_entities(work_dir=work_dir, top_k=args.top_k)
+            _print_json(res)
+            return 0
+
         if args.agent_cmd == "lookup-lore":
             terms: list[Any] | None = None
             if args.terms_json:
@@ -215,12 +227,14 @@ def _run_agent(argv: list[str]) -> int:
             chars = _load_json_arg(args.characters_json, None, "characters-json")
             terms_dict = _load_json_arg(args.terms_json, None, "terms-json")
             style_prof = _load_json_arg(args.style_profile_json, None, "style-profile-json")
+            skeleton = _load_json_arg(args.narrative_skeleton_json, None, "narrative-skeleton-json")
             res = agent_workflow.update_glossary_entries(
                 work_dir=work_dir,
                 characters=chars,
                 terms=terms_dict,
                 lock=not args.no_lock,
                 style_profile=style_prof,
+                narrative_skeleton=skeleton,
             )
             _print_json(res)
             return 0
@@ -339,10 +353,15 @@ def _build_translate_parser() -> argparse.ArgumentParser:
         help="关闭跨章摘要衔接，以启用多章高并发加速翻译",
     )
     parser.add_argument(
+        "--parallel-chapters",
+        action="store_true",
+        help="开启多章并发连贯模式：并发翻译时仍携带 Phase 1.5 全书叙事骨架与前章大纲/衔接上下文",
+    )
+    parser.add_argument(
         "--chunk-max-chars",
         type=int,
         default=None,
-        help="覆盖单分块最大日文字符数（默认 1600）",
+        help="覆盖单分块最大日文字符数（默认 1200）",
     )
     parser.add_argument("--no-horizontal", action="store_true", help="保留原书排版方向，不强制转为中文横排")
     parser.add_argument("--profile", type=str, default=None, help="指定本地已保存 API 配置档（id 或名称）")
@@ -402,6 +421,8 @@ def _run_translate(argv: list[str]) -> int:
             pipe_cfg["enable_critic"] = False
     if args.no_chapter_summary:
         pipe_cfg["enable_chapter_summary"] = False
+    if args.parallel_chapters:
+        pipe_cfg["parallel_chapter_continuity"] = True
     if args.chunk_max_chars is not None:
         pipe_cfg["chunk_max_chars"] = max(200, int(args.chunk_max_chars))
     if args.mode:
