@@ -508,6 +508,46 @@ class TestPipelinePerformanceAndModes(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_turbo_uses_dedicated_polish_model_when_configured(self) -> None:
+        state_srv = _MockLLMServerState(delay_sec=0.0)
+        server, thread, base_url = _start_mock_llm_server(state_srv)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                txt_in = tmp_path / "model_route.txt"
+                txt_in.write_text("第一章　夜\n「おはよう」と彼女は言った。\n", encoding="utf-8")
+                cfg = deep_merge(
+                    DEFAULT_CONFIG,
+                    {
+                        "pipeline": {
+                            "mode": "turbo",
+                            "enable_glossary_extract": False,
+                            "enable_web_lore_search": False,
+                            "enable_critic": False,
+                            "enable_chapter_summary": False,
+                        },
+                        "search": {"enabled": False},
+                    },
+                )
+                llm = LLMClient(api_key="k", base_url=base_url, protocol="openai")
+                try:
+                    runner = TranslationRunner(
+                        cfg=cfg,
+                        llm=llm,
+                        models={"draft": "fast-draft-model", "polish": "strong-literary-model"},
+                    )
+                    res = runner.run(txt_in, output_path=tmp_path / "out.txt", work_dir=tmp_path / "w")
+                finally:
+                    llm.close()
+                self.assertEqual(res.status, "ok")
+                used_models = [r["payload"].get("model") for r in state_srv.requests]
+                self.assertIn("strong-literary-model", used_models)
+                self.assertNotIn("fast-draft-model", used_models)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

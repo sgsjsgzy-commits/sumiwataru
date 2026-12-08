@@ -34,6 +34,7 @@ from sumiwataru.postprocess import (
     QAIssue,
     check_paragraph_qa,
     clean_punctuation,
+    collect_style_hints,
     glossary_pairs,
     needs_critic_review,
     write_qa_report,
@@ -593,13 +594,13 @@ class TranslationRunner:
         style = self.cfg.get("style", {})
         punct = self.cfg.get("punctuation", {})
         ctx_jp, ctx_zh = paragraph_context(
-            chapter.paragraphs, cache, position, int(pipe.get("context_window_paragraphs", 5)), previous,
+            chapter.paragraphs, cache, position, int(pipe.get("context_window_paragraphs", 8)), previous,
         )
         source = "\n".join([*ctx_jp, *(p.text for p in batch)])
         glossary = self._format_glossary_adaptive(state, source)
         summaries = state.format_recent_summaries(up_to_href=chapter.href, relevant_text=source) if mode != "fast" else ""
         temp_draft = get_temperature(self.cfg, "draft", 0.25)
-        temp_polish = get_temperature(self.cfg, "polish", 0.42)
+        temp_polish = get_temperature(self.cfg, "polish", 0.45)
         if mode == "precision":
             _, voice, _ = resolve_style_preset(style)
             draft = self._translation_pass(
@@ -613,8 +614,9 @@ class TranslationRunner:
                     lambda rows: build_polish_prompts(rows, draft, glossary, ctx_zh, style, summaries, ctx_jp),
                 )
         else:
+            fused_model = self.models["draft"] if mode == "fast" else self.models["polish"]
             draft = self._translation_pass(
-                "fused", self.models["draft"], temp_draft if mode == "fast" else temp_polish,
+                "fused", fused_model, temp_draft if mode == "fast" else temp_polish,
                 chapter.href, batch, cache, state,
                 lambda rows: build_fused_translate_prompts(rows, glossary, summaries, ctx_jp, ctx_zh, style),
             )
@@ -632,30 +634,40 @@ class TranslationRunner:
         if review:
             self._check_pause_stop()
             names = glossary_pairs(state, confirmed_only=True)
-            concerns = {
-                p.pid: [i.reason for i in check_paragraph_qa(chapter.href, p.pid, final[p.pid], p.text, names)]
-                for p in batch if p.pid in review
-            }
+            source_by_pid = {p.pid: p.text for p in batch}
+            qa_concerns: dict[str, list[str]] = {}
+            style_concerns: dict[str, list[str]] = {}
+            prompt_concerns: dict[str, list[str]] = {}
+            for p in batch:
+                if p.pid not in review:
+                    continue
+                qa_list = [i.reason for i in check_paragraph_qa(chapter.href, p.pid, final[p.pid], p.text, names)]
+                style_list = collect_style_hints(final[p.pid], p.text)
+                qa_concerns[p.pid] = qa_list
+                style_concerns[p.pid] = style_list
+                prompt_concerns[p.pid] = [*qa_list, *style_list]
             system, prompt = build_critic_prompts(
                 batch, final, glossary, style, recent_summaries=summaries, context_jp=ctx_jp,
-                context_zh=ctx_zh, review_pids=review, concerns=concerns,
+                context_zh=ctx_zh, review_pids=review, concerns=prompt_concerns,
             )
             response = self.llm.chat_json(
                 model=self.models["critic"], system_prompt=system, user_prompt=prompt,
-                temperature=get_temperature(self.cfg, "critic", 0.15), stop_event=self._cancel_signal,
+                temperature=get_temperature(self.cfg, "critic", 0.22), stop_event=self._cancel_signal,
             )
             with self._lock:
                 self.critic_calls += 1
             fixes = response.get("fixes")
             if isinstance(fixes, dict):
-                source_by_pid = {p.pid: p.text for p in batch}
                 for pid in review:
                     value = fixes.get(pid)
                     if isinstance(value, str) and (cleaned := clean_punctuation(value, punct)):
                         original = source_by_pid[pid]
                         after = {i.reason for i in check_paragraph_qa(chapter.href, pid, cleaned, original, names)}
-                        if after.issubset(concerns[pid]):
-                            final[pid] = cleaned
+                        if not after.issubset(qa_concerns[pid]):
+                            continue
+                        if not qa_concerns[pid] and len(collect_style_hints(cleaned, original)) > len(style_concerns[pid]):
+                            continue
+                        final[pid] = cleaned
         updates = {
             p.pid: {"jp": p.text, "draft": draft[p.pid], "polished": polished[p.pid], "final": final[p.pid],
                     "source": "api"}
@@ -690,13 +702,18 @@ class TranslationRunner:
             mode = "turbo"
         concurrency = max(1, int(concurrency_override or pipe.get("concurrency", 6)))
         use_summaries = mode != "fast" and bool(pipe.get("enable_chapter_summary", True))
-        limit = max(0, int(pipe.get("context_window_paragraphs", 5)))
+        limit = max(0, int(pipe.get("context_window_paragraphs", 8)))
         spine = book_chapters if book_chapters is not None else chapters
         state.set_chapter_order([ch.href for ch in spine])
         predecessor = {right.href: left for left, right in zip(spine, spine[1:])}
         self._reset_counters()
         self._total_chapters = len(chapters)
-        chunks = {ch.href: chunk_paragraphs(ch.paragraphs, int(pipe.get("chunk_max_chars", 2200))) for ch in chapters}
+        chunk_max_chars = int(pipe.get("chunk_max_chars", 1600))
+        chunk_max_paras = int(pipe.get("chunk_max_paragraphs", 0)) or None
+        chunks = {
+            ch.href: chunk_paragraphs(ch.paragraphs, chunk_max_chars, chunk_max_paras)
+            for ch in chapters
+        }
         caches = {ch.href: state.load_chapter_cache(ch.href) for ch in chapters}
         for ch in chapters:
             cache = caches[ch.href]
@@ -715,7 +732,13 @@ class TranslationRunner:
         if extract_only:
             return {}
         workers = 1 if use_summaries else min(concurrency, max(1, len(chapters)))
-        self._emit("phase", f"正文按段衔接，待译 {pending} 块，同时处理 {workers} 章。")
+        if use_summaries and concurrency > 1:
+            self._emit(
+                "phase",
+                f"正文按章连贯精译（待译 {pending} 块；已开启跨章摘要衔接，关闭可启用 {concurrency} 并发多章提速）。",
+            )
+        else:
+            self._emit("phase", f"正文按段衔接，待译 {pending} 块，同时处理 {workers} 章。")
         summarized = {s["href"] for s in state.glossary["chapter_summaries"] if s["summary"]}
 
         def translate_chapter(ch: ChapterDoc) -> None:

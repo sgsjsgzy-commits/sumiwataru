@@ -9,6 +9,8 @@ import threading
 import unittest
 from pathlib import Path
 
+import yaml
+
 from sumiwataru import APP_NAME, APP_SUBTITLE
 from sumiwataru.config import (
     DEFAULT_CONFIG,
@@ -23,9 +25,10 @@ from sumiwataru.config import (
     save_config,
     save_profiles,
 )
-from sumiwataru.epub_io import ParagraphItem
-from sumiwataru.postprocess import check_paragraph_qa, clean_punctuation, needs_critic_review
+from sumiwataru.epub_io import ParagraphItem, chunk_paragraphs
+from sumiwataru.postprocess import check_paragraph_qa, clean_punctuation, collect_style_hints, needs_critic_review
 from sumiwataru.prompts import (
+    NARRATIVE_GUIDE,
     build_chapter_summary_prompts,
     build_critic_prompts,
     build_draft_prompts,
@@ -225,6 +228,275 @@ class TestCoreModules(unittest.TestCase):
         )
         self.assertNotIn("P0001", flagged)
         self.assertIn("P0002", flagged)
+
+    def test_config_yaml_style_presets_synced_and_rich_few_shot(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        yaml_raw = yaml.safe_load((repo_root / "config.yaml").read_text(encoding="utf-8"))
+        cfg = load_config()
+
+        self.assertEqual(yaml_raw["style"]["presets"], STYLE_PRESETS)
+        self.assertEqual(cfg["style"]["presets"], STYLE_PRESETS)
+        self.assertEqual(
+            set(STYLE_PRESETS.keys()),
+            {"lucid_grace", "crisp_modern", "literary_cinematic", "snappy_banter"},
+        )
+        for preset_id, preset in STYLE_PRESETS.items():
+            self.assertGreaterEqual(len(preset["principles"]), 4, preset_id)
+            self.assertGreaterEqual(len(preset["few_shot_examples"]), 5, preset_id)
+            for ex in preset["few_shot_examples"]:
+                self.assertTrue(str(ex.get("jp", "")).strip(), preset_id)
+                self.assertTrue(str(ex.get("zh", "")).strip(), preset_id)
+                self.assertEqual(
+                    check_paragraph_qa("", "P0001", ex["zh"], ex["jp"]),
+                    [],
+                    f"QA issue in {preset_id} few_shot: {ex['zh']}",
+                )
+                self.assertEqual(
+                    collect_style_hints(ex["zh"], ex["jp"]),
+                    [],
+                    f"Style hint in {preset_id} few_shot: {ex['zh']}",
+                )
+
+    def test_prompts_craft_criteria_and_mock_routing_keywords(self) -> None:
+        for kw in ("简", "信", "达", "雅", "承前省主语", "它/它们", "轻小说"):
+            self.assertIn(kw, NARRATIVE_GUIDE)
+        self.assertTrue(any(k in NARRATIVE_GUIDE for k in ("声纹", "声口")))
+        self.assertTrue(any(k in NARRATIVE_GUIDE for k in ("微动作", "分镜")))
+        self.assertTrue(any(k in NARRATIVE_GUIDE for k in ("单行", "卡点")))
+
+        paras = [ParagraphItem("P0001", "机の上の封筒を手に取り、そっと開いた。", "p")]
+
+        sys_ext, usr_ext = build_glossary_extract_prompts("本文テスト", "", "", book_title="テスト作品")
+        self.assertIn("提炼", sys_ext)
+        self.assertNotIn("终审", sys_ext)
+        self.assertIn('"characters"', usr_ext)
+        self.assertIn("uncertain", usr_ext)
+
+        sys_fused, _ = build_fused_translate_prompts(paras, "", "", [], [], "lucid_grace")
+        self.assertIn("一次成稿", sys_fused)
+        self.assertNotIn("初译", sys_fused)
+        self.assertNotIn("终审", sys_fused)
+        self.assertIn("承前省略", sys_fused)
+        self.assertIn("它/它们", sys_fused)
+        self.assertIn("轻小说", sys_fused)
+        for kw in ("简", "信", "达", "雅"):
+            self.assertIn(kw, sys_fused)
+        self.assertTrue(any(k in sys_fused for k in ("声纹", "脑内", "微动作", "单行")))
+
+        sys_draft, _ = build_draft_prompts(paras, "", "", [], "简·信·达·雅")
+        self.assertIn("初译", sys_draft)
+        self.assertNotIn("一次成稿", sys_draft)
+        self.assertNotIn("终审", sys_draft)
+        self.assertIn("承前省略", sys_draft)
+        self.assertIn("它/它们", sys_draft)
+        self.assertIn("轻小说", sys_draft)
+        self.assertTrue(any(k in sys_draft for k in ("吐槽", "尾音", "拟声", "单行")))
+
+        sys_polish, _ = build_polish_prompts(paras, {"P0001": "拿起桌上的信封，轻轻拆开。"}, "", [], "lucid_grace")
+        self.assertNotIn("一次成稿", sys_polish)
+        self.assertNotIn("终审", sys_polish)
+        self.assertIn("它/它们", sys_polish)
+        self.assertIn("轻小说", sys_polish)
+        for kw in ("简", "信", "达", "雅"):
+            self.assertIn(kw, sys_polish)
+        self.assertTrue(any(k in sys_polish for k in ("声纹", "微动作", "少年")))
+
+        sys_critic, usr_critic = build_critic_prompts(
+            paras,
+            {"P0001": "拿起桌上的信封，轻轻拆开。"},
+            "",
+            "lucid_grace",
+            review_pids=["P0001"],
+            concerns={"P0001": ["文风提示：示例"]},
+        )
+        self.assertIn("终审", sys_critic)
+        self.assertIn('"fixes"', usr_critic)
+        self.assertIn("文风提示：示例", usr_critic)
+        self.assertIn("轻小说", sys_critic)
+        for kw in ("简", "信", "达", "雅"):
+            self.assertIn(kw, sys_critic)
+        self.assertTrue(any(k in sys_critic for k in ("口吻", "声音", "老气", "吐槽", "单行")))
+
+        sys_sum, usr_sum = build_chapter_summary_prompts("第一章 内容")
+        self.assertNotIn("终审", sys_sum)
+        self.assertIn("概括以下章节", usr_sum)
+
+    def test_collect_style_hints_detection_and_zero_false_positives(self) -> None:
+        self.assertTrue(
+            collect_style_hints(
+                "桌上的杯子和书包，它们都落了一层灰。",
+                "机の上のコップとかばんは埃をかぶっていた。",
+            )
+        )
+        self.assertTrue(collect_style_hints("白色的窗帘的微弱的光的影子落在地板上。"))
+        self.assertTrue(collect_style_hints("我也有过在雨夜里独自迷路的经历。"))
+        self.assertTrue(collect_style_hints("她像猫似的蜷在沙发上，一副快睡着了的样子。"))
+        self.assertTrue(collect_style_hints("他眼底闪过一抹笑意，悄然勾起唇角。"))
+
+        stiff_and_clause_cases = [
+            (
+                "猫を追い払うようにしっしと片手を振る。",
+                "她挥着一只手发出“去去”的声音。",
+            ),
+            (
+                "「もういい」と彼女は冷たく言った。",
+                "她用冷淡的口吻说道：“够了。”",
+            ),
+            (
+                "ゾンビに追われたときも、家族に置いていかれたときも、サメに襲われたときも、彼は頬をかいていた。",
+                "被僵尸追的时候，被家人丢下的时候，被鲨鱼袭击的时候，他都在挠脸。",
+            ),
+        ]
+        for idx, (src_jp, bad_zh) in enumerate(stiff_and_clause_cases, 1):
+            self.assertTrue(collect_style_hints(bad_zh, src_jp), f"Expected style hints on: {bad_zh}")
+            self.assertEqual(check_paragraph_qa("", f"S{idx:03d}", bad_zh, src_jp), [])
+            self.assertEqual(
+                needs_critic_review([ParagraphItem(f"S{idx:03d}", src_jp, "p")], {f"S{idx:03d}": bad_zh}),
+                [f"S{idx:03d}"],
+                f"Expected needs_critic_review trigger on: {bad_zh}",
+            )
+
+        for clean_zh in (
+            "“爱蜜莉雅握紧了苍穹之剑。”",
+            "“爱蜜莉雅拿起了苍穹之剑。”(P0001)",
+            "“莉乃，我们走。”",
+            "“再等五秒。”",
+            "嘴上说着才没有在意，眼神却诚实得要命。这人哪来的自信觉得自己藏得住啊。",
+            "“别、别误会了！只是刚好顺路多买了一份而已，不吃就拿去喂猫吧！”",
+            "指尖刚勾住袖口，又在半空顿了顿，终究只是把掌心的手机按亮又摁灭。",
+        ):
+            self.assertEqual(collect_style_hints(clean_zh), [], f"False positive on: {clean_zh}")
+
+        duel_jp = (
+            "「動くな」背伸びして襟元を整える彼女の指先が鎖骨をかすめ、一瞬だけ止まる。"
+            "「ボタン、掛け違えてる」目の前のつむじを見下ろして喉を鳴らしつつ、彼は「寝ぼけてたんだよ」と強がった。彼女は小さく鼻を鳴らした。"
+        )
+        duel_zh = (
+            "“别动。”她踮脚替他理平领口，指尖擦过锁骨时顿了半拍，“扣子系歪了。”"
+            "他低头看着近在咫尺的发旋，喉结滚了滚，却嘴硬地回了一句：“昨晚睡迷糊了才这样——再说，这不挺好吗？”"
+            "她轻轻哼了一声，指尖顺势在衣襟上拍了两下才收回。"
+        )
+        self.assertGreaterEqual(len(duel_zh), 95)
+        self.assertLessEqual(len(duel_zh), 120)
+        self.assertEqual(duel_zh.count("他"), 2)
+        self.assertEqual(duel_zh.count("她"), 2)
+        self.assertEqual(collect_style_hints(duel_zh, duel_jp), [])
+        self.assertEqual(
+            needs_critic_review([ParagraphItem("D0001", duel_jp, "p")], {"D0001": duel_zh}),
+            [],
+        )
+
+        palm_path = Path(__file__).resolve().parent.parent / "docs" / "examples" / "palm-bilingual.txt"
+        palm_lines = [line.strip() for line in palm_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertGreaterEqual(len(palm_lines), 8)
+        self.assertEqual(len(palm_lines) % 2, 0)
+        for idx in range(0, len(palm_lines), 2):
+            jp_line, zh_line = palm_lines[idx], palm_lines[idx + 1]
+            self.assertEqual(collect_style_hints(zh_line, jp_line), [], f"False positive on palm sample: {zh_line}")
+            self.assertEqual(
+                needs_critic_review([ParagraphItem(f"P{idx:04d}", jp_line, "p")], {f"P{idx:04d}": zh_line}),
+                [],
+                f"Critic false positive on palm sample: {zh_line}",
+            )
+
+    def test_scene_chunking_style_profile_alias_recall_and_false_friend_qa(self) -> None:
+        # 1. Dual-cap chunk_paragraphs caps dialogue-heavy bursts instead of creating 85-paragraph blocks
+        dialogue_burst = [ParagraphItem(f"P{i:04d}", f"「一言{i}」", "p") for i in range(1, 86)]
+        chunks = chunk_paragraphs(dialogue_burst, max_chars=1600)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(all(len(c) <= 35 for c in chunks))
+        self.assertEqual([p.pid for c in chunks for p in c], [p.pid for p in dialogue_burst])
+
+        # 2. WorkState style_profile & partial/alias character matching prevent voice-sheet loss
+        with tempfile.TemporaryDirectory() as tmp:
+            state = WorkState(Path(tmp) / "work")
+            state.merge_extracted_glossary(
+                {
+                    "style_profile": {
+                        "genre_tone": "校园青春恋爱·透明微酸",
+                        "narrative_pov": "第一人称少女贴身独白",
+                        "address_rules": ["素直→小直：平语带刺"],
+                        "motifs_and_wordplay": ["浮上/沈む呼应海与睡床"],
+                    },
+                    "characters": {
+                        "愛川素直": {
+                            "zh_name": "爱川素直",
+                            "aliases": ["素直"],
+                            "gender": "女",
+                            "first_person": "あたし",
+                            "speech_style": "任性冷淡、短句带刺",
+                        },
+                        "真田秋也": {
+                            "zh_name": "真田秋也",
+                            "gender": "男",
+                            "first_person": "俺",
+                            "speech_style": "寡言稳重、克制温柔",
+                        },
+                    },
+                }
+            )
+            # Only short surname/given name appear in batch text — both voice sheets must still be recalled
+            prompt_glossary = state.format_glossary_for_prompt(filter_text="素直は真田くんに微笑んだ。")
+            self.assertIn("校园青春恋爱·透明微酸", prompt_glossary)
+            self.assertIn("爱川素直", prompt_glossary)
+            self.assertIn("真田秋也", prompt_glossary)
+            self.assertIn("任性冷淡、短句带刺", prompt_glossary)
+
+        # 3. Katakana boundary protects アキレス腱 from false-flagging locked name アキ -> 秋
+        names = [("アキ", "秋")]
+        self.assertEqual(
+            check_paragraph_qa("ch1.xhtml", "P0001", "鞋跟顶着我的跟腱。", "アキレス腱に当たる。", names),
+            [],
+        )
+        miss_aki = check_paragraph_qa("ch1.xhtml", "P0002", "“我们走吧。”", "「アキ、行こう」", names)
+        self.assertTrue(any("アキ → 秋" in i.reason for i in miss_aki))
+
+        # 4. Pure-Kanji heading/date does not false-flag as untranslated
+        self.assertEqual(check_paragraph_qa("ch1.xhtml", "P0003", "引用文献", "引用文献"), [])
+        self.assertEqual(
+            check_paragraph_qa("ch1.xhtml", "P0004", "二〇二二年十二月　榛名丼", "二〇二二年十二月　榛名丼"),
+            [],
+        )
+
+        # 5. JP->CN false friends are caught by hard QA and trigger Critic
+        ff_cases = [
+            ("耳の穴にじわじわと、生温かいお湯が入り込んでくる気がした。", "只觉得耳朵眼里正一点点渗进温热的汤水。"),
+            ("机の上に手紙が置いてあった。", "桌上放着一卷手纸。"),
+            ("冷たい床に座り込んだ。", "一屁股坐到冰凉的床上。"),
+        ]
+        for idx, (src_jp, bad_zh) in enumerate(ff_cases, 1):
+            qa = check_paragraph_qa("ch1.xhtml", f"F{idx:03d}", bad_zh, src_jp)
+            self.assertTrue(any("假朋友" in i.reason for i in qa), f"Expected false-friend QA on: {bad_zh}")
+            self.assertEqual(
+                needs_critic_review([ParagraphItem(f"F{idx:03d}", src_jp, "p")], {f"F{idx:03d}": bad_zh}),
+                [f"F{idx:03d}"],
+            )
+
+        # 6. Japanese syntax calques & stiff classical words caught, while intentional anaphora is spared
+        calque_cases = [
+            ("膜が張ったように見えるのは、ベッドに横になっている彼女の視界が、まだ明瞭じゃないからだ。", "眼前像是蒙了一层薄膜，是因为横躺在床上的那一位，视野还没能清明过来。"),
+            ("ぱちりと目蓋を開く。", "我啪地睁开眼皮。"),
+            ("素直と違って、私は読書が好きなのだ。", "和素直不同，我是喜欢读书的。"),
+            ("口を動かしているクラスメイトたち。", "同龄的同学们翕动着嘴巴。"),
+        ]
+        for idx, (src_jp, bad_zh) in enumerate(calque_cases, 1):
+            self.assertTrue(collect_style_hints(bad_zh, src_jp), f"Expected style hint on: {bad_zh}")
+            self.assertEqual(
+                needs_critic_review([ParagraphItem(f"C{idx:03d}", src_jp, "p")], {f"C{idx:03d}": bad_zh}),
+                [f"C{idx:03d}"],
+            )
+
+        # Intentional emotional anaphora in source Japanese must not false-flag pronoun clutter
+        anaphora_jp = "「私と動物園に行くために。私と遊園地に行くために。私とお祭りに行くために。私と映画館に行くために」"
+        anaphora_zh = "“为了和我去动物园。为了和我去游乐园。为了和我逛祭典。为了和我去看电影。”"
+        self.assertEqual(collect_style_hints(anaphora_zh, anaphora_jp), [])
+
+        # 7. Contrastive few-shot block renders 避坑 vs 活译
+        _, usr_fused = build_fused_translate_prompts(
+            [ParagraphItem("P0001", "「おはよう」", "p")], "", "", [], [], "lucid_grace"
+        )
+        self.assertIn("避坑：", usr_fused)
+        self.assertIn("活译：", usr_fused)
 
 
 if __name__ == "__main__":

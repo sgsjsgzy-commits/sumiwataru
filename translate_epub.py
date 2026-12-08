@@ -119,7 +119,8 @@ def _build_agent_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="保留日文假名注音（默认自动剥离 <rt>/<rp>）",
     )
-    p_init.add_argument("--chunk-max-chars", type=int, default=2200, help="单分块最大日文字符数")
+    p_init.add_argument("--chunk-max-chars", type=int, default=1600, help="单分块最大日文字符数")
+    p_init.add_argument("--chunk-max-paragraphs", type=int, default=0, help="单分块最大段落数（0 为自动折算）")
 
     # lookup-lore
     p_lore = sub.add_parser("lookup-lore", help="联网检索官方中文人名/书名/专有名词")
@@ -135,6 +136,7 @@ def _build_agent_parser() -> argparse.ArgumentParser:
     p_gloss.add_argument("-w", "--work-dir", type=Path, default=None, help="工作区目录")
     p_gloss.add_argument("--characters-json", type=str, default=None, help="角色表 JSON 字符串或路径")
     p_gloss.add_argument("--terms-json", type=str, default=None, help="术语表 JSON 字符串或路径")
+    p_gloss.add_argument("--style-profile-json", type=str, default=None, help="全书文体定调档案 JSON 字符串或路径")
     p_gloss.add_argument("--no-lock", action="store_true", help="写入时不锁定条目")
 
     # next
@@ -184,6 +186,7 @@ def _run_agent(argv: list[str]) -> int:
                 strip_furigana=not args.no_strip_furigana,
                 bilingual=args.bilingual,
                 chunk_max_chars=args.chunk_max_chars,
+                chunk_max_paragraphs=args.chunk_max_paragraphs,
             )
             _print_json(res)
             return 0
@@ -210,11 +213,13 @@ def _run_agent(argv: list[str]) -> int:
         if args.agent_cmd == "update-glossary":
             chars = _load_json_arg(args.characters_json, None, "characters-json")
             terms_dict = _load_json_arg(args.terms_json, None, "terms-json")
+            style_prof = _load_json_arg(args.style_profile_json, None, "style-profile-json")
             res = agent_workflow.update_glossary_entries(
                 work_dir=work_dir,
                 characters=chars,
                 terms=terms_dict,
                 lock=not args.no_lock,
+                style_profile=style_prof,
             )
             _print_json(res)
             return 0
@@ -321,6 +326,17 @@ def _build_translate_parser() -> argparse.ArgumentParser:
         default=None,
         help="终审策略：targeted（质量门控）| all（全量）| off（关闭）",
     )
+    parser.add_argument(
+        "--no-chapter-summary",
+        action="store_true",
+        help="关闭跨章摘要衔接，以启用多章高并发加速翻译",
+    )
+    parser.add_argument(
+        "--chunk-max-chars",
+        type=int,
+        default=None,
+        help="覆盖单分块最大日文字符数（默认 1600）",
+    )
     parser.add_argument("--no-horizontal", action="store_true", help="保留原书排版方向，不强制转为中文横排")
     parser.add_argument("--profile", type=str, default=None, help="指定本地已保存 API 配置档（id 或名称）")
     parser.add_argument("--api-key", type=str, default=None, help="临时覆盖 API Key")
@@ -377,6 +393,10 @@ def _run_translate(argv: list[str]) -> int:
         pipe_cfg["critic_mode"] = args.critic_mode
         if args.critic_mode == "off":
             pipe_cfg["enable_critic"] = False
+    if args.no_chapter_summary:
+        pipe_cfg["enable_chapter_summary"] = False
+    if args.chunk_max_chars is not None:
+        pipe_cfg["chunk_max_chars"] = max(200, int(args.chunk_max_chars))
     if args.mode:
         pipe_cfg["mode"] = args.mode
     if args.concurrency is not None:

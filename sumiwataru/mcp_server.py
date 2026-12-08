@@ -61,8 +61,13 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 },
                 "chunk_max_chars": {
                     "type": "integer",
-                    "default": 2200,
+                    "default": 1600,
                     "description": "Maximum Japanese characters per translation batch chunk.",
+                },
+                "chunk_max_paragraphs": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Optional max paragraphs per chunk (0 = auto-derived from chunk_max_chars, ~35).",
                 },
             },
             "required": ["input_path"],
@@ -150,6 +155,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "terms": {
                     "type": "object",
                     "description": "Mapping of Japanese term -> term info dict or zh_name string.",
+                    "additionalProperties": True,
+                },
+                "style_profile": {
+                    "type": "object",
+                    "description": "Optional whole-book narrative style profile (genre_tone, narrative_pov, dialogue_rhythm, address_rules, motifs_and_wordplay).",
                     "additionalProperties": True,
                 },
                 "lock": {
@@ -258,7 +268,8 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             preset=args.get("preset", "lucid_grace"),
             strip_furigana=bool(args.get("strip_furigana", True)),
             bilingual=bool(args.get("bilingual", False)),
-            chunk_max_chars=int(args.get("chunk_max_chars", 2200)),
+            chunk_max_chars=int(args.get("chunk_max_chars", 1600)),
+            chunk_max_paragraphs=int(args.get("chunk_max_paragraphs", 0)),
         ),
         "get_book_status": lambda args: agent_workflow.get_workflow_status(
             work_dir=args["work_dir"],
@@ -273,6 +284,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             characters=args.get("characters"),
             terms=args.get("terms"),
             lock=bool(args.get("lock", True)),
+            style_profile=args.get("style_profile"),
         ),
         "get_next_translation_batch": lambda args: agent_workflow.get_next_batch(
             work_dir=args["work_dir"],

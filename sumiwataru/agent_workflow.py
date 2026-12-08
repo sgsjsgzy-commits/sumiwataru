@@ -38,7 +38,14 @@ from sumiwataru.epub_io import (
     unpack_epub,
 )
 from sumiwataru.lore_search import KANA_RE, LoreResult, LoreSearcher
-from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation, glossary_pairs, write_qa_report
+from sumiwataru.postprocess import (
+    QAIssue,
+    check_paragraph_qa,
+    clean_punctuation,
+    collect_style_hints,
+    glossary_pairs,
+    write_qa_report,
+)
 from sumiwataru.prompts import build_fused_translate_prompts, paragraph_context, resolve_style_preset
 from sumiwataru.state import WorkState, _atomic_write_json
 
@@ -90,7 +97,8 @@ def init_book_workspace(
     preset: str = "lucid_grace",
     strip_furigana: bool = True,
     bilingual: bool = False,
-    chunk_max_chars: int = 2200,
+    chunk_max_chars: int = 1600,
+    chunk_max_paragraphs: int = 0,
 ) -> dict[str, Any]:
     """Unpack EPUB or split TXT book, extract metadata, chunk chapters, and build manifest.json."""
     src_path = Path(input_path).resolve()
@@ -112,7 +120,7 @@ def init_book_workspace(
     pipe_cfg = cfg.get("pipeline") or {}
     force_horizontal = bool(epub_cfg.get("force_horizontal", True))
     target_lang = str(epub_cfg.get("target_lang", "zh-CN"))
-    ctx_window = int(pipe_cfg.get("context_window_paragraphs", 5))
+    ctx_window = int(pipe_cfg.get("context_window_paragraphs", 8))
     chosen_preset = preset if preset in STYLE_PRESETS else "lucid_grace"
 
     chapters: list[ChapterDoc] = []
@@ -159,7 +167,11 @@ def init_book_workspace(
         ]
         _atomic_write_json(payload_abs, para_dicts)
 
-        chunks = chunk_paragraphs(ch.paragraphs, max_chars=int(chunk_max_chars))
+        chunks = chunk_paragraphs(
+            ch.paragraphs,
+            max_chars=int(chunk_max_chars),
+            max_paragraphs=(int(chunk_max_paragraphs) or None),
+        )
         chunk_entries = [
             {
                 "chunk_index": c_idx,
@@ -216,6 +228,7 @@ def init_book_workspace(
             "target_lang": target_lang,
             "bilingual": bool(bilingual),
             "chunk_max_chars": int(chunk_max_chars),
+            "chunk_max_paragraphs": int(chunk_max_paragraphs),
             "context_window_paragraphs": ctx_window,
         },
         "chapters": manifest_chapters,
@@ -357,13 +370,19 @@ def update_glossary_entries(
     characters: dict[str, Any] | None = None,
     terms: dict[str, Any] | None = None,
     lock: bool = True,
+    style_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Insert or update character sheets and terms in glossary.json."""
+    """Insert or update character sheets, terms, and optional book style_profile in glossary.json."""
     work_p, _ = _load_manifest(work_dir)
     state = WorkState(work_p)
 
     updated_chars = 0
     updated_terms = 0
+    updated_profile = False
+
+    if isinstance(style_profile, dict) and style_profile:
+        state.update_style_profile(style_profile, overwrite=True)
+        updated_profile = True
 
     if isinstance(characters, dict):
         for jp_name, val in characters.items():
@@ -404,8 +423,10 @@ def update_glossary_entries(
         "work_dir": str(work_p),
         "updated_characters": updated_chars,
         "updated_terms": updated_terms,
+        "updated_style_profile": updated_profile,
         "total_characters": len(state.glossary.get("characters") or {}),
         "total_terms": len(state.glossary.get("terms") or {}),
+        "style_profile": state.glossary.get("style_profile") or {},
         "glossary_path": str(state.glossary_path),
     }
 
@@ -507,7 +528,7 @@ def get_next_batch(
     included = {p.pid for p in batch_paras}
 
     settings = manifest.get("settings") or {}
-    ctx_size = int(settings.get("context_window_paragraphs", 5))
+    ctx_size = int(settings.get("context_window_paragraphs", 8))
     previous = []
     chapter_pos = chapters.index(target_chapter)
     if chapter_pos and first_pos < ctx_size:
@@ -524,7 +545,10 @@ def get_next_batch(
 
     preset_name, voice_guide, few_shot_examples = resolve_style_preset(style_cfg)
     batch_jp_blob = "\n".join([*context_before_jp, *(p.text for p in batch_paras)])
-    glossary_text = state.format_glossary_for_prompt(filter_text=batch_jp_blob)
+    total_glossary_entries = len(state.glossary.get("characters") or {}) + len(state.glossary.get("terms") or {})
+    glossary_text = state.format_glossary_for_prompt(
+        filter_text=None if total_glossary_entries <= 80 else batch_jp_blob
+    )
     recent_summaries = state.format_recent_summaries(up_to_href=target_chapter["href"], relevant_text=batch_jp_blob)
 
     sys_prompt, user_prompt = build_fused_translate_prompts(
@@ -615,6 +639,7 @@ def submit_translation_batch(
     unknown_pids: list[str] = []
     cleaned_map: dict[str, str] = {}
     qa_issues: list[QAIssue] = []
+    style_hints: list[dict[str, Any]] = []
 
     for raw_pid, raw_text in translations.items():
         pid = str(raw_pid).strip()
@@ -626,6 +651,10 @@ def submit_translation_batch(
             raise ValueError(f"{chapter_href} / {pid} 需要非空译文字符串。")
         issues = check_paragraph_qa(chapter_href, pid, cleaned, source_jp=orig_by_pid[pid], confirmed_names=names)
         qa_issues.extend(issues)
+        hints = collect_style_hints(cleaned, orig_by_pid[pid])
+        if hints:
+            preview = cleaned[:80] + ("…" if len(cleaned) > 80 else "")
+            style_hints.append({"pid": pid, "hints": hints, "text_preview": preview})
 
         updates[pid] = {"jp": orig_by_pid[pid], "draft": cleaned, "polished": cleaned,
                         "final": cleaned, "source": "agent"}
@@ -656,6 +685,8 @@ def submit_translation_batch(
         "cleaned_translations": cleaned_map,
         "qa_issues": [asdict(iss) for iss in qa_issues],
         "qa_issue_count": len(qa_issues),
+        "style_hints": style_hints,
+        "style_hint_count": len(style_hints),
         "chapter_completed_paragraphs": ch_done_paras,
         "chapter_total_paragraphs": len(all_paras),
         "remaining_chunks": total_chunks - done_chunks,

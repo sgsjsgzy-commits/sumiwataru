@@ -281,6 +281,103 @@ class TestLoreSearch(unittest.TestCase):
             finally:
                 searcher.close()
 
+    def test_zhwiki_variant_spaced_name_bangumi_anime_fallback_and_confidence_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = WorkState(Path(tmp) / "work")
+            seen_params: list[dict[str, Any]] = []
+
+            def fake_get(url: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> _FakeResponse:
+                params = params or {}
+                seen_params.append({"url": url, "params": dict(params)})
+                if "api.bgm.tv/search/subject/" in url:
+                    if "type=1" in url:
+                        return _FakeResponse(json_data={"list": [{"id": 11, "name": "学園ラブ", "name_cn": "学园恋曲"}]})
+                    if "type=2" in url:
+                        return _FakeResponse(json_data={"list": [{"id": 22, "name": "学園ラブ", "name_cn": "学园恋曲"}]})
+                if "api.bgm.tv/v0/subjects/11/characters" in url:
+                    return _FakeResponse(json_data=[])
+                if "api.bgm.tv/v0/subjects/22/characters" in url:
+                    return _FakeResponse(
+                        json_data=[{"id": 301, "name": "星野みなみ", "name_cn": "星野南", "relation": "主角"}]
+                    )
+                if "ja.wikipedia.org/w/api.php" in url:
+                    if params.get("action") == "opensearch":
+                        return _FakeResponse(json_data=["", ["レプリカだって、恋をする。"], [""], [""]])
+                    return _FakeResponse(
+                        json_data={
+                            "query": {
+                                "pages": {
+                                    "1": {
+                                        "title": "レプリカだって、恋をする。",
+                                        "langlinks": [{"lang": "zh", "*": "复制品的我也会谈恋爱。"}],
+                                        "extract": "轻小说",
+                                    }
+                                }
+                            }
+                        }
+                    )
+                if "zh.wikipedia.org/w/api.php" in url:
+                    if params.get("prop") == "extracts" and params.get("exchars", 0) >= 10000:
+                        return _FakeResponse(
+                            json_data={
+                                "query": {
+                                    "pages": {
+                                        "1": {
+                                            "title": "复制品的我也会谈恋爱。",
+                                            "extract": "登场人物：爱川素直（日语：愛川 素直）是本尊。",
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    if params.get("action") == "opensearch":
+                        return _FakeResponse(json_data=["", [], [], []])
+                    return _FakeResponse(json_data={"query": {"search": []}})
+                if "bing.com/search" in url:
+                    return _FakeResponse(
+                        text=(
+                            "<html><body><ol>"
+                            '<li class="b_algo"><h2><a href="https://example.com/noisy">杂谈</a></h2>'
+                            '<div class="b_caption"><p>译名：胡乱猜测词</p></div></li>'
+                            "</ol></body></html>"
+                        )
+                    )
+                return _FakeResponse(json_data={"query": {"search": []}})
+
+            searcher = LoreSearcher(search_cfg={"enabled": True, "sources": ["bangumi", "wikipedia", "bing"]}, state=state)
+            try:
+                with (
+                    patch.object(searcher.session, "get", side_effect=fake_get),
+                    patch.object(searcher.session, "post", return_value=_FakeResponse(json_data={"data": []})),
+                ):
+                    # 1. Bangumi type=2 anime fallback finds character when type=1 novel has empty roster
+                    r_bgm = searcher.search_term("星野みなみ", category="character", book_title="学園ラブ 1")
+                    self.assertEqual(r_bgm.status, "official_found")
+                    self.assertEqual(r_bgm.zh_name, "星野南")
+
+                    # 2. Space-tolerant zhwiki scan matches '愛川 素直' for '愛川素直' and sends variant=zh-cn
+                    r_wiki = searcher.search_term("愛川素直", category="character", book_title="レプリカだって、恋をする。 (1)")
+                    self.assertEqual(r_wiki.status, "official_found")
+                    self.assertEqual(r_wiki.zh_name, "爱川素直")
+                    self.assertTrue(
+                        any(
+                            "zh.wikipedia.org" in item["url"] and item["params"].get("variant") == "zh-cn"
+                            for item in seen_params
+                        )
+                    )
+
+                # 3. Without LLM disambiguator, low-confidence (<0.72) noisy Bing hit is NOT auto-confirmed
+                searcher_web = LoreSearcher(search_cfg={"enabled": True, "sources": ["bing"]}, state=state)
+                try:
+                    with patch.object(searcher_web.session, "get", side_effect=fake_get):
+                        r_noise = searcher_web.search_term("未收录原创词", category="item", book_title="未知作品")
+                    self.assertEqual(r_noise.status, "not_found")
+                    self.assertEqual(r_noise.zh_name, "")
+                finally:
+                    searcher_web.close()
+            finally:
+                searcher.close()
+
 
 if __name__ == "__main__":
     unittest.main()

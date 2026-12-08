@@ -105,11 +105,11 @@ PYTHONUTF8 = "1"
 
 | 工具名 | 必填参数 | 可选参数 | 说明 |
 | --- | --- | --- | --- |
-| `init_book` | `input_path` | `work_dir`, `preset`, `strip_furigana`, `bilingual`, `chunk_max_chars` | 解包 EPUB 或按章切分 TXT，写入 `manifest.json`、章节分块与 `glossary.json` |
-| `lookup_official_lore` | `work_dir` | `terms`, `max_workers` | 并发检索 Bangumi / Wikipedia (`ja->zh`) / 萌娘百科 / Bing & DDG，优先锁定官方译名 |
-| `update_glossary` | `work_dir` | `characters`, `terms`, `lock` | 写入或锁定人物设定（性别/自称/口吻）与专有名词译名 |
-| `get_next_translation_batch` | `work_dir` | `batch_chunks`, `chapter_href` | 拉取下一批待译段落，附带已过滤词表、前章摘要、前 5 段双语衔接与文风范例 |
-| `submit_translation_batch` | `work_dir`, `chapter_href`, `translations` | `summary` | 提交 `{pid: 译文}`，自动标点规整、执行 QA 检查并原子落盘断点 |
+| `init_book` | `input_path` | `work_dir`, `preset`, `strip_furigana`, `bilingual`, `chunk_max_chars`, `chunk_max_paragraphs` | 解包 EPUB 或按章切分 TXT，按字符+段落双限与场景边界切块，写入 `manifest.json` 与 `glossary.json` |
+| `lookup_official_lore` | `work_dir` | `terms`, `max_workers` | 并发检索 Bangumi（书目+动画兜底）/ Wikipedia (`ja->zh` + `zh-cn` 简繁转换) / 萌娘百科 / Bing & DDG，优先锁定官方译名 |
+| `update_glossary` | `work_dir` | `characters`, `terms`, `style_profile`, `lock` | 写入或锁定人物设定（含 `aliases` 常见简称/性别/自称/口吻）、专有名词与全书文体档案 `style_profile` |
+| `get_next_translation_batch` | `work_dir` | `batch_chunks`, `chapter_href` | 拉取下一批待译段落，附带全书文体档案、智能简称匹配词表、前章摘要、前 8 段双语衔接与正反对比文风范例 |
+| `submit_translation_batch` | `work_dir`, `chapter_href`, `translations` | `summary` | 提交 `{pid: 译文}`，自动标点规整、执行硬 QA（含日汉假朋友检测）与文风诊断（返回 `qa_issues` 与 `style_hints`）并原子落盘断点 |
 | `get_book_status` | `work_dir` | — | 查看全书章节完成度、词表统计、官方命中数与 QA 问题计数 |
 | `pack_translated_book` | `work_dir` | `output_path`, `allow_partial` | 全书译完后导出 EPUB/TXT 与 QA 报告。开启 `allow_partial` 可导出含待译原文的试读本 |
 
@@ -122,10 +122,10 @@ PYTHONUTF8 = "1"
 在已连接 `sumiwataru` MCP 的对话中发送类似提示词：
 
 ```text
-请使用 sumiwataru-translate 技能和 sumiwataru MCP 工具，将 D:\novels\sample.epub 整本翻译成简体中文（文风采用 lucid_grace 清澄灵气流）：
+请使用 sumiwataru-translate 技能和 sumiwataru MCP 工具，将 D:\novels\sample.epub 整本翻译成简体中文（文风采用 lucid_grace 清澄灵气流（简信达雅 · 青春透明感））：
 1. 调用 init_book 初始化到 work/sample；
 2. 先梳理人物与疑难物品/技能名称，调用 lookup_official_lore（必要时结合你的联网搜索）核查官方中文译名并调用 update_glossary 锁定；
-3. 循环调用 get_next_translation_batch -> 高质量翻译 -> submit_translation_batch 提交，遇到 QA 告警立即修正，章末附上简要摘要；
+3. 循环调用 get_next_translation_batch -> 按简·信·达·雅与轻小说灵魂五感准则高质量翻译（承前省主语、禁器物“它们”、贴身脑内碎碎念、角色声纹与对手戏推拉空气感、拟声拟态分镜微动作、文库本单行卡点、双拒伪文艺套词与老气散文/死板舞台腔）-> submit_translation_batch 提交，同时自查 qa_issues 与 style_hints 告警并立即重修重交，章末附上简要摘要；
 4. 全部完成后调用 pack_translated_book 输出横排中文 EPUB 与 qa_report.md。
 ```
 
@@ -164,10 +164,24 @@ python translate_epub.py agent pack -w work/book --allow-partial -o novels/book_
 
 ---
 
-## 4. 质量控制与断点续传说明
+## 4. 文风预设、轻小说质感与七类诊断说明
+
+### 4.1 内置文风预设与轻小说灵魂五感
+
+| 预设 ID | 名称 | 核心定位 |
+| --- | --- | --- |
+| `lucid_grace`（默认） | **清澄灵气流（简信达雅 · 青春透明感）** | 贴身脑内碎碎念（自由间接引语）、遮名可辨角色声纹与推拉张力、分镜微动作、单行卡点，双拒伪文艺套词与老气散文/舞台腔 |
+| `crisp_modern` | **清爽现代流（轻快白话 · 鲜活日常感）** | 零冗余介词、短句推进、干净鲜活的年轻日常口语与吐槽分寸 |
+| `literary_cinematic` | **文学电影感（分镜留白 · 清冷余韵）** | 景别切换与声光触感微动作、长短句留白节拍、严禁煽情堆砌 |
+| `snappy_banter` | **轻快吐槽流（漫才接梗 · 反差糖刀）** | 装傻吐槽语序落点、青春尾音分寸、单行反差卡点与糖刀稳准收束 |
+
+### 4.2 质量控制与断点续传说明
 
 1. 每次提交按段落合并到磁盘上的最新断点。下次取稿时只领取连续的待译段落，可以直接接上同一块里人工校订过的前句。
-2. **即时 QA 拦截**：提交结果后会当场返回 `qa_issues`（检测残留日文假名、未转换的 `「」`/`『』`、未闭合中文双引号 `“”`、空译文或疑似未翻译原文、异常长度比）。除误报外，若确为真缺陷，直接针对对应 `pid` 再次 `submit` 即可覆写修复。
+2. **即时 QA 拦截与七类文风诊断闭环（`qa_issues` + `style_hints`）**：提交结果后会同步返回两类自检信号——
+   - `qa_issues`（`qa_issue_count`）：硬缺陷拦截（残留日文假名、未转换 `「」`/`『』`、未闭合中文双引号 `“”`、带假名边界保护的锁定译名偏差、日汉假朋友误译如 `お湯→汤水`/`床→睡床`/`手紙→手纸`、时长误译、改口/推测漂移、空译文或疑似未翻译原文、异常长度比）。
+   - `style_hints`（`style_hint_count`）：轻小说文风瑕疵诊断提示——密集“的”字定语链、器物/五官“它们”或高频“它”、短段人称代词扎堆（避开原文排比与正常双人对白对手戏）、日式名词化与欧化套壳、日式语序直译（`，是因为……` / `我是……的` / `睁开眼皮` / `不知为何` / `被要求`）、比况词“似的/的样子”复沓、连环“……的话/……的时候”、伪文艺套词堆砌与死板舞台腔/译制片腔/老气书面词（如“用……的口吻说道”“发出……的声音”“那一位”“翕动/犹疑/予以”）。该诊断仅作轻小说质感润色提示，不计入硬 QA 错误数。
+   - 若核对原文后确认属于真缺陷或翻译腔瑕疵，直接针对对应 `pid` 重修并再次 `submit` 即可覆写修复（如修订已收束的章节，可顺带刷新 `summary`）。
 3. **官方设定优先**：`update_glossary` 默认 `lock=true` 并将来源标记为 `user`（联网确认条目标记为 `official_web`），后续自动抽取绝不会覆盖已锁定的官方或人工定译。
 4. 换章时可参考前章末尾的日中对照。词条重现时，`recent_summaries` 还会检索相关的早期摘要。章末的 `summary` 宜写清互称变化、物件去向、未兑现的约定以及人物此刻知道的事。修订已完成段落会使该章旧摘要失效，可在同次提交附上修订后的摘要。
 5. 锁定译名、对白引号、秒数等可疑差异会在提交回执、状态统计和最终报告中出现。核对原文后可只重交相应的 PID。试读导出的 `status` 为 `partial`，并分别返回已译段数和总段数。

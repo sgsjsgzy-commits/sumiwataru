@@ -20,7 +20,7 @@
 ### 2. 智能体原生工作流版（免额外 API Key，订阅智能体直接使用）
 适合已订阅 **Antigravity / Claude Code / Codex CLI / Cursor / OpenClaw** 的用户，**无需购买额外第三方 API Key**：
 - 仓库内置通用 `SKILL.md`（同步配置于 `skills/sumiwataru-translate/`、`.claude/skills/sumiwataru-translate/`、`.agents/skills/sumiwataru-translate/`）与纯 Python 标准库 **MCP 服务（`sumiwataru` / `sumiwataru-mcp`）**及 **`agent` CLI**。
-- 由您订阅的智能体直接接管全流程：`init_book` 解包切分 → 梳理人物/疑难术语并调用 `lookup_official_lore` 优先核查官方译名 → `update_glossary` 锁定词表 → 循环 `get_next_translation_batch` 与 `submit_translation_batch` 按「清澄灵气流」逐批翻译并自查 QA → `pack_translated_book` 导出横排中文成书。
+- 由您订阅的智能体直接接管全流程：`init_book` 解包切分 → 梳理人物/疑难术语并调用 `lookup_official_lore` 优先核查官方译名 → `update_glossary` 锁定词表 → 循环 `get_next_translation_batch` 与 `submit_translation_batch` 按「清澄灵气流（简·信·达·雅 × 轻小说灵魂五感）」逐批翻译并同步核查 `qa_issues` 与七类 `style_hints` 双重回执 → `pack_translated_book` 导出横排中文成书。
 - 接入示例见 [智能体工作流](docs/AGENT_WORKFLOW.md)。两章原创短篇《掌心》展示了改口、跨章物件和一句省略主语的托付。[日中对照试读](docs/examples/palm-bilingual.txt)
 
 ## 整本翻译与实测
@@ -43,12 +43,13 @@
 
 传统小说翻译脚本往往陷入两个极端：单线程三阶段（初译→润色→终审）整本书动辄请求数千次、耗时极长；而简单单轮直译又容易丢主语、人名译法前后矛盾、充满“翻译腔”。Sumiwataru 通过五项工程设计同时解决速度与质感问题：
 
-1. **Phase 1 全书并发建档 + 官方设定先锁后译**
-   - 流水线首先使用 `ThreadPoolExecutor` 并发扫描各章节（按 `14,000` 字符重叠滑动窗口抽取，避免盲目截断），汇总全书角色档案（性别、第一人称自称、说话口吻）与疑难词条。
-   - 随后由 `LoreSearcher` 并发查询 **Bangumi / Wikipedia / 萌娘百科 / 搜索引擎** 并缓存至 `lore_cache.json`，在正文开译前把官方定译写入 `glossary.json` 并锁定，从根源消灭全书前后译名不一致与“官方名被 AI 瞎编”。
-2. **Turbo 融合提示 + 确定性质量门控（Quality-Gated Critic）**
-   - 默认 `turbo` 模式不再盲目对每段发送 3 次 LLM 请求，而是通过 `build_fused_translate_prompts` 将**日语省略主语消歧、文风心法、Few-shot 语感示范、全书词表、前章摘要与前 5 段日汉双语衔接**融合为一次高密度直出精译。
-   - 译后立即经过零成本确定性质量门控 `needs_critic_review`（检测假名残留、引号异常、词表漏译、对话括弧丢失及翻译腔特征），**仅对被门控命中的少数疑难分块触发 Critic 终审**。
+1. **Phase 1 全书并发建档（文体圣经 + 角色别名声纹）+ 官方设定先锁后译**
+   - 流水线首先使用 `ThreadPoolExecutor` 并发扫描各章节（按 `14,000` 字符重叠滑动窗口抽取），在提炼角色档案（译名、常见简称 `aliases`、性别、自称、说话口吻）与疑难词条的同时，同步沉淀**全书文体定调档案（`style_profile`：题材空气感、主视角独白温度、对白节奏、人物互称规则、反复意象与双关）**；词表筛选自动支持简称与日语姓名切分匹配，避免简称段落丢失角色声纹。
+   - 随后由 `LoreSearcher` 并发查询 **Bangumi（轻小说 + 动画角色兜底）/ Wikipedia（`ja -> zh` + `variant=zh-cn` 自动转简体 + 18,000 字空格容忍扫描）/ 萌娘百科 / 搜索引擎** 并缓存至 `lore_cache.json`，结合无 LLM 置信度护栏过滤噪音，在正文开译前锁定官方定译。
+2. **双限场景分块 + 正反对比精译 + 假朋友硬检与精准门控终审（Quality-Gated Critic）**
+   - 分块采用**字符上限（默认 `1600`）+ 段落上限（自动折算 ~35 段/块）+ 场景/对话边界切分**，配合 8 段日汉双语滚动上下文，彻底避免对话密集章单批塞入 60–85 段导致模型注意力稀释。
+   - 默认 `turbo` 模式直接调用高质量 `polish` 模型（而非低配 `draft` 模型），通过去冗余的 `build_fused_translate_prompts` 与四大预设内置的**「日文 / 避坑死译 / 活译质感」正反对比示范**直出轻小说母语级译文。
+   - 译后立即经过零成本确定性硬质检 `check_paragraph_qa`（含假名边界保护防止 `アキ` 误撞 `アキレス腱`、纯汉字短题免误报、以及 `お湯→汤水` / `床→睡床` / `手紙→手纸` 等**日汉假朋友硬检**）与文风诊断 `collect_style_hints`（精准识别日式因果倒装 `，是因为……`、`我是……的`、`睁开眼皮`、`不知为何`、密集“的”字链、器物“它们”、死板舞台腔与老气书面词等病灶），自动触发 Critic 按自然轻小说语序重顺，并通过不劣化门控守住底线。
 3. **三模式按需切换**
    | 模式 | 翻译阶段 | Critic 终审策略 | 适用场景 |
    | --- | --- | --- | --- |
@@ -66,10 +67,10 @@
 
 | 预设 ID | 名称 | 核心风格 |
 | --- | --- | --- |
-| `lucid_grace`（默认） | **清澄灵气流** | 落笔见人见境、顺着汉语呼吸、听声辨人、形活而神定——严守原意的同时清澈灵动有呼吸感 |
-| `crisp_modern` | **清爽现代流** | 自然白话、句式干脆利落、去翻译腔，适合校园日常与快节奏冒险 |
-| `literary_cinematic` | **文学电影感** | 强化镜头语言、光影留白与克制叙事节拍，适合悬疑、群像与严肃奇幻 |
-| `snappy_banter` | **轻快吐槽流** | 突出漫才接梗与内心吐槽反差节奏，适合恋爱喜剧与轻松日常 |
+| `lucid_grace`（默认） | **清澄灵气流（简信达雅 · 青春透明感）** | 融合简·信·达·雅与轻小说灵魂五感：贴身脑内碎碎念（自由间接引语）、遮名可辨的角色声纹与对手戏推拉空气感、拟声拟态分镜微动作、文库本单行卡点与翻页钩子，双拒伪文艺套词与老气散文/死板舞台腔 |
+| `crisp_modern` | **清爽现代流（轻快白话 · 鲜活日常感）** | 零冗余介词、短句推进、鲜活年轻的日常口语，严守事实细节、吐槽节奏与青春轻快呼吸 |
+| `literary_cinematic` | **文学电影感（分镜留白 · 清冷余韵）** | 强化景别视线切换与声光触感微动作，长短句错落卡点、克制留白，严禁伪文艺煽情与舞台腔 |
+| `snappy_banter` | **轻快吐槽流（漫才接梗 · 反差糖刀）** | 装傻与吐槽语序脆爽落点、青春尾音分寸不油腻，守住单行反差卡点，正经糖刀桥段稳准收束 |
 
 还可在 `config.yaml` 或界面中通过 `custom_principles` 追加自定义文风要求。
 
@@ -91,11 +92,11 @@
 │   ├── epub_io.py                       # 纯 lxml EPUB/TXT 解析、去注音、横排转换与打包
 │   ├── state.py                         # 线程安全 WorkState、glossary v2 与原子断点缓存
 │   ├── prompts.py                       # 抽词、官方译名消歧、融合译/三阶译/摘要提示词构建
-│   ├── postprocess.py                   # 中文标点规范化、段落 QA 检查与 Critic 质量门控
+│   ├── postprocess.py                   # 中文标点规范化、段落 QA、七类文风诊断 (`collect_style_hints`) 与 Critic 质量门控
 │   ├── lore_search.py                   # Bangumi / Wikipedia / 萌娘百科 / 搜索并发官方考据
 │   ├── llm_client.py                    # OpenAI 兼容 & Anthropic 原生客户端（连接池/退避/统计）
 │   ├── pipeline.py                      # 并发 TranslationRunner（turbo/precision/fast）与 QA 报告
-│   ├── agent_workflow.py                # 订阅智能体零 API Key 工作流核心引擎
+│   ├── agent_workflow.py                # 订阅智能体零 API Key 工作流核心引擎（含 `qa_issues` 与 `style_hints` 双回执）
 │   ├── mcp_server.py                    # 纯 Python 标准库 Stdio JSON-RPC 2.0 MCP 服务端
 │   └── gui/                             # PyQt6 桌面端 5 页面与 80ms 节流异步线程框架
 ├── skills/sumiwataru-translate/SKILL.md # 通用智能体技能文档 (OpenClaw / Agent CLI)
@@ -174,6 +175,7 @@ python translate_epub.py novel.txt -o novel_zh.txt --preset snappy_banter --no-w
 - `--no-web-search`：禁用联网官方设定检索
 - `--no-horizontal`：保留原 EPUB 排版方向，不强制转中文横排
 - `--critic-mode {targeted,all,off}` / `--no-polish` / `--no-critic`：控制润色与终审策略
+- `--no-chapter-summary` / `--chunk-max-chars N`：关闭跨章摘要以启用多章高并发加速，或覆盖单分块最大字符数（默认 `1600`）
 - `--profile` / `--api-key` / `--base-url` / `--protocol {openai,anthropic}` / `--model` / `--proxy` / `--rps`：灵活覆盖 API 配置
 
 ---
@@ -201,7 +203,7 @@ python translate_epub.py novel.txt -o novel_zh.txt --preset snappy_banter --no-w
 
 ## 配置与输出产物说明 (Configuration & Outputs)
 
-- **配置文件 `config.yaml`**：控制 `pipeline`（模式、并发、分块大小 `chunk_max_chars: 2200`、上下文窗 `context_window_paragraphs: 5`、各阶段温度）、`epub`（`strip_furigana`、`force_horizontal`、`bilingual`、`target_lang`）、`search`（联网数据源 `bangumi`/`wikipedia`/`moegirl`/`bing`/`ddg`、超时与代理）、`punctuation`（直角引号转弯引号、心理独白括号、破折号/省略号规整）与 `style` 预设。
+- **配置文件 `config.yaml`**：控制 `pipeline`（模式、并发、双限分块 `chunk_max_chars: 1600` / `chunk_max_paragraphs`、上下文窗 `context_window_paragraphs: 8`、各阶段温度）、`epub`（`strip_furigana`、`force_horizontal`、`bilingual`、`target_lang`）、`search`（联网数据源 `bangumi`/`wikipedia`/`moegirl`/`bing`/`ddg`、超时与代理）、`punctuation`（直角引号转弯引号、心理独白括号、破折号/省略号规整）与 `style` 正反对比预设。
 - **API 档案与环境变量**：
   - 环境变量模板见 [`.env.example`](.env.example)，使用纯标准库解析 `.env`，无需强制安装 `python-dotenv`。
   - GUI 保存的多组 API 档案默认存放于当前目录 `./profiles.json`（若存在）或 `~/.sumiwataru/profiles.json`，亦可通过 `SUMIWATARU_PROFILES_PATH` 自定义路径。

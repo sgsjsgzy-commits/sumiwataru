@@ -36,6 +36,81 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
+_PURE_KANJI_RE = re.compile(r"^[\u4E00-\u9FFF]+$")
+_NAME_SPLIT_RE = re.compile(r"[\s　・･·]+")
+
+
+def _normalize_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items = [s.strip() for s in re.split(r"[\r\n,，、]+", raw) if s.strip()]
+    elif isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        return []
+    return list(dict.fromkeys(items))
+
+
+def _normalize_style_profile(raw: Any) -> dict[str, Any]:
+    info = dict(raw) if isinstance(raw, dict) else {}
+
+    def _norm_lines(val: Any) -> list[str]:
+        if isinstance(val, str):
+            items = [s.strip() for s in val.splitlines() if s.strip()]
+        elif isinstance(val, list):
+            items = [str(x).strip() for x in val if str(x).strip()]
+        else:
+            return []
+        return list(dict.fromkeys(items))
+
+    return {
+        "genre_tone": str(info.get("genre_tone") or "").strip(),
+        "narrative_pov": str(info.get("narrative_pov") or "").strip(),
+        "dialogue_rhythm": str(info.get("dialogue_rhythm") or "").strip(),
+        "address_rules": _norm_lines(info.get("address_rules")),
+        "motifs_and_wordplay": _norm_lines(info.get("motifs_and_wordplay")),
+    }
+
+
+def _name_variants_for_match(jp_name: str, info: dict[str, Any] | None = None, *, is_character: bool = False) -> list[str]:
+    """Return surface keys that should trigger glossary recall (full name, explicit aliases, surname/given-name parts)."""
+    variants: list[str] = []
+    base = (jp_name or "").strip()
+    if base:
+        variants.append(base)
+        compact = re.sub(r"[\s　]+", "", base)
+        if compact and compact != base:
+            variants.append(compact)
+    if isinstance(info, dict):
+        for alias in _normalize_str_list(info.get("aliases")):
+            if alias not in variants:
+                variants.append(alias)
+    if is_character and base:
+        parts = [p for p in _NAME_SPLIT_RE.split(base) if len(p) >= 2]
+        for part in parts:
+            if part not in variants:
+                variants.append(part)
+        compact = re.sub(r"[\s　]+", "", base)
+        if _PURE_KANJI_RE.match(compact):
+            if len(compact) == 4:
+                for half in (compact[:2], compact[2:]):
+                    if half not in variants:
+                        variants.append(half)
+            elif len(compact) == 3:
+                if compact[:2] not in variants:
+                    variants.append(compact[:2])
+    return variants
+
+
+def _entry_matches_text(jp_key: str, info: dict[str, Any] | None, text: str, *, is_character: bool = False) -> bool:
+    if not text or not jp_key:
+        return False
+    compact_text = re.sub(r"[\s　]+", "", text)
+    for variant in _name_variants_for_match(jp_key, info, is_character=is_character):
+        if variant in text or variant in compact_text:
+            return True
+    return False
+
+
 def _normalize_character_entry(jp_name: str, raw: Any) -> dict[str, Any]:
     if isinstance(raw, str):
         return {
@@ -44,6 +119,7 @@ def _normalize_character_entry(jp_name: str, raw: Any) -> dict[str, Any]:
             "first_person": "",
             "speech_style": "",
             "notes": "",
+            "aliases": [],
             "source": "ai",
             "confidence": "high",
             "evidence_url": "",
@@ -58,6 +134,7 @@ def _normalize_character_entry(jp_name: str, raw: Any) -> dict[str, Any]:
         "first_person": str(info.get("first_person") or "").strip(),
         "speech_style": str(info.get("speech_style") or "").strip(),
         "notes": str(info.get("notes") or "").strip(),
+        "aliases": _normalize_str_list(info.get("aliases")),
         "source": str(info.get("source") or "ai").strip(),
         "confidence": str(info.get("confidence") or "high").strip(),
         "evidence_url": str(info.get("evidence_url") or "").strip(),
@@ -121,6 +198,7 @@ class WorkState:
                 "language": "ja",
                 "zh_title": "",
             },
+            "style_profile": _normalize_style_profile({}),
             "characters": {},
             "terms": {},
             "chapter_summaries": [],
@@ -174,9 +252,15 @@ class WorkState:
                         {"href": str(item["href"]), "summary": str(item.get("summary") or "")}
                     )
 
+            raw_profile = raw.get("style_profile")
+            style_profile = _normalize_style_profile(raw_profile)
+            if raw_profile is not None and raw_profile != style_profile:
+                migrated = True
+
             data = {
                 "schema_version": 2,
                 "book_meta": book_meta,
+                "style_profile": style_profile,
                 "characters": chars,
                 "terms": terms,
                 "chapter_summaries": summaries,
@@ -268,12 +352,40 @@ class WorkState:
             if any(pid not in rows or entry.get("jp") != rows[pid] for pid, entry in saved.items()):
                 raise ValueError(mismatch)
 
+    def update_style_profile(self, profile: dict[str, Any], *, overwrite: bool = True) -> dict[str, Any]:
+        """Update or merge the whole-book narrative style profile (tone, POV, address rules, motifs)."""
+        if not isinstance(profile, dict):
+            return _normalize_style_profile(self.glossary.get("style_profile"))
+        incoming = _normalize_style_profile(profile)
+        with self._lock, self._glossary_lock:
+            self.glossary = self._load_glossary()
+            cur = _normalize_style_profile(self.glossary.get("style_profile"))
+            for key in ("genre_tone", "narrative_pov", "dialogue_rhythm"):
+                if incoming[key] and (overwrite or not cur[key]):
+                    cur[key] = incoming[key]
+            for key in ("address_rules", "motifs_and_wordplay"):
+                if incoming[key]:
+                    cur[key] = incoming[key] if overwrite else list(dict.fromkeys([*cur[key], *incoming[key]]))
+            self.glossary["style_profile"] = cur
+            self.save_glossary()
+            return dict(cur)
+
     def merge_extracted_glossary(self, extracted: dict[str, Any]) -> None:
-        """Merge extracted characters/terms without overwriting locked, user-edited, or official entries."""
+        """Merge extracted characters/terms/style_profile without overwriting locked, user-edited, or official entries."""
         if not isinstance(extracted, dict):
             return
         with self._lock, self._glossary_lock:
             self.glossary = self._load_glossary()
+            if isinstance(extracted.get("style_profile"), dict):
+                cur_prof = _normalize_style_profile(self.glossary.get("style_profile"))
+                inc_prof = _normalize_style_profile(extracted["style_profile"])
+                for key in ("genre_tone", "narrative_pov", "dialogue_rhythm"):
+                    if not cur_prof[key] and inc_prof[key]:
+                        cur_prof[key] = inc_prof[key]
+                for key in ("address_rules", "motifs_and_wordplay"):
+                    if inc_prof[key]:
+                        cur_prof[key] = list(dict.fromkeys([*cur_prof[key], *inc_prof[key]]))[:12]
+                self.glossary["style_profile"] = cur_prof
             existing_chars = self.glossary.setdefault("characters", {})
             for jp_name, raw_info in (extracted.get("characters") or {}).items():
                 if not jp_name or not isinstance(raw_info, (dict, str)):
@@ -293,6 +405,8 @@ class WorkState:
                 for field in ("gender", "first_person", "speech_style", "notes", "search_hint"):
                     if (not cur.get(field) or (field == "gender" and cur.get(field) == "未知")) and incoming.get(field):
                         cur[field] = incoming[field]
+                if incoming.get("aliases"):
+                    cur["aliases"] = list(dict.fromkeys([*cur.get("aliases", []), *incoming["aliases"]]))
 
             existing_terms = self.glossary.setdefault("terms", {})
             for jp_term, raw_info in (extracted.get("terms") or {}).items():
@@ -361,6 +475,8 @@ class WorkState:
             ):
                 if key in updates and updates[key] is not None:
                     cur[key] = str(updates[key]).strip()
+            if "aliases" in updates and updates["aliases"] is not None:
+                cur["aliases"] = _normalize_str_list(updates["aliases"])
             if "locked" in updates:
                 cur["locked"] = bool(updates["locked"])
             self.save_glossary()
@@ -509,7 +625,8 @@ class WorkState:
                 names = {
                     info["zh_name"] for section in ("terms", "characters")
                     for jp, info in self.glossary[section].items()
-                    if jp in relevant_text and len(info["zh_name"]) >= 2
+                    if _entry_matches_text(jp, info, relevant_text, is_character=(section == "characters"))
+                    and len(info["zh_name"]) >= 2
                 }
                 matches = []
                 for index, entry in enumerate(summaries[:-limit]):
@@ -523,14 +640,32 @@ class WorkState:
     def format_glossary_for_prompt(self, filter_text: str | None = None) -> str:
         with self._lock:
             lines: list[str] = []
+            prof = _normalize_style_profile(self.glossary.get("style_profile"))
+            prof_lines: list[str] = []
+            if prof["genre_tone"]:
+                prof_lines.append(f"- 作品基调：{prof['genre_tone']}")
+            if prof["narrative_pov"]:
+                prof_lines.append(f"- 叙事视角与口吻：{prof['narrative_pov']}")
+            if prof["dialogue_rhythm"]:
+                prof_lines.append(f"- 对白与吐槽节奏：{prof['dialogue_rhythm']}")
+            if prof["address_rules"]:
+                prof_lines.append("- 人物互称规则：" + "；".join(prof["address_rules"][:8]))
+            if prof["motifs_and_wordplay"]:
+                prof_lines.append("- 反复意象与双关备忘：" + "；".join(prof["motifs_and_wordplay"][:8]))
+            if prof_lines:
+                lines.append("【全书文体与叙事定调】")
+                lines.extend(prof_lines)
+
             chars = self.glossary.get("characters") or {}
             filtered_chars: list[tuple[str, dict[str, Any]]] = []
             for jp_name, info in chars.items():
-                if filter_text is not None and jp_name not in filter_text:
+                if filter_text is not None and not _entry_matches_text(jp_name, info, filter_text, is_character=True):
                     continue
                 filtered_chars.append((jp_name, info))
 
             if filtered_chars:
+                if lines:
+                    lines.append("")
                 lines.append("【角色设定、语气与称呼表】")
                 for jp_name, info in filtered_chars:
                     parts = [f"{jp_name} -> {info.get('zh_name', jp_name)}"]
@@ -539,6 +674,8 @@ class WorkState:
                             "官方译名" if info.get("source") == "official_web" else "已锁定"
                         )
                         parts.append(f"[{tag}]")
+                    if info.get("aliases"):
+                        parts.append(f"常见简称:{'/'.join(info['aliases'][:4])}")
                     if info.get("gender") and info.get("gender") != "未知":
                         parts.append(f"性别:{info['gender']}")
                     if info.get("first_person"):
@@ -552,12 +689,14 @@ class WorkState:
             terms = self.glossary.get("terms") or {}
             filtered_terms: list[tuple[str, dict[str, Any]]] = []
             for jp_term, info in terms.items():
-                if filter_text is not None and jp_term not in filter_text:
+                if filter_text is not None and not _entry_matches_text(jp_term, info, filter_text, is_character=False):
                     continue
                 filtered_terms.append((jp_term, info))
 
             if filtered_terms:
-                lines.append("\n【专有名词与术语表】")
+                if lines:
+                    lines.append("")
+                lines.append("【专有名词与术语表】")
                 for jp_term, info in filtered_terms:
                     zh = info.get("zh_name", jp_term)
                     cat = info.get("category", "term")

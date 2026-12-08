@@ -44,7 +44,7 @@ from sumiwataru.gui import (
     WorkerThread,
     make_section_header,
 )
-from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation, glossary_pairs
+from sumiwataru.postprocess import QAIssue, check_paragraph_qa, clean_punctuation, collect_style_hints, glossary_pairs
 from sumiwataru.state import WorkState
 
 
@@ -137,6 +137,7 @@ class ReviewView(QWidget):
         filter_defs = [
             ("all", "全部段落"),
             ("any_issue", "仅问题段落"),
+            ("style_hint", "文风瑕疵"),
             ("kana", "残留假名"),
             ("quote", "引号未闭合"),
             ("corner", "直角引号"),
@@ -301,9 +302,15 @@ class ReviewView(QWidget):
         self._refresh_table()
 
     @staticmethod
-    def _issue_matches_filter(issues: list[QAIssue], filter_key: str) -> bool:
+    def _issue_matches_filter(
+        issues: list[QAIssue],
+        filter_key: str,
+        style_hints: list[str] | None = None,
+    ) -> bool:
         if filter_key == "all":
             return True
+        if filter_key == "style_hint":
+            return bool(style_hints)
         if not issues:
             return False
         if filter_key == "any_issue":
@@ -324,8 +331,9 @@ class ReviewView(QWidget):
         ch = self._chapters[idx]
         q = self.search_edit.text().strip().lower()
 
-        rows_data: list[tuple[str, str, str, list[QAIssue]]] = []
+        rows_data: list[tuple[str, str, str, list[QAIssue], list[str]]] = []
         total_issues = 0
+        total_style_hints = 0
         translated_cnt = 0
         names = glossary_pairs(self._state, confirmed_only=True)
 
@@ -335,23 +343,28 @@ class ReviewView(QWidget):
             if zh:
                 translated_cnt += 1
             issues = check_paragraph_qa(ch.href, p.pid, zh, source_jp=p.text, confirmed_names=names) if zh else []
+            hints = collect_style_hints(zh, p.text) if zh else []
             if issues:
                 total_issues += len(issues)
+            if hints:
+                total_style_hints += 1
 
-            if not self._issue_matches_filter(issues, self._qa_filter):
+            if not self._issue_matches_filter(issues, self._qa_filter, hints):
                 continue
             if q and q not in p.text.lower() and q not in zh.lower() and q not in p.pid.lower():
                 continue
-            rows_data.append((p.pid, p.text, zh, issues))
+            rows_data.append((p.pid, p.text, zh, issues, hints))
 
-        self.qa_summary_badge.setText(f"本章已译 {translated_cnt}/{len(ch.paragraphs)} · QA 告警 {total_issues}")
+        self.qa_summary_badge.setText(
+            f"本章已译 {translated_cnt}/{len(ch.paragraphs)} · QA {total_issues} · 文风提示 {total_style_hints}"
+        )
         self.qa_summary_badge.apply_tone("warning" if total_issues else "success", self._theme)
 
         self._populating = True
         try:
             self.para_table.setRowCount(len(rows_data))
             self._visible_pids = []
-            for r, (pid, jp, zh, issues) in enumerate(rows_data):
+            for r, (pid, jp, zh, issues, hints) in enumerate(rows_data):
                 self._visible_pids.append(pid)
                 self.para_table.setRowHeight(r, 40)
 
@@ -359,9 +372,13 @@ class ReviewView(QWidget):
                 pid_item.setFlags(pid_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.para_table.setItem(r, 0, pid_item)
 
-                qa_text = " / ".join(i.reason for i in issues) if issues else ("通过" if zh else "待翻译")
+                parts = [i.reason for i in issues]
+                if hints:
+                    parts.extend(f"文风:{h}" for h in hints)
+                qa_text = " / ".join(parts) if parts else ("通过" if zh else "待翻译")
                 qa_item = QTableWidgetItem(qa_text)
                 qa_item.setFlags(qa_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                qa_item.setToolTip(qa_text)
                 self.para_table.setItem(r, 1, qa_item)
 
                 jp_item = QTableWidgetItem(jp)
@@ -426,7 +443,9 @@ class ReviewView(QWidget):
             self.zh_editor.setPlainText(new_zh)
         names = glossary_pairs(self._state, confirmed_only=True)
         issues = check_paragraph_qa(self._current_href, pid, new_zh, jp_text, names) if new_zh else []
-        qa_text = " / ".join(i.reason for i in issues) if issues else ("通过" if new_zh else "待翻译")
+        hints = collect_style_hints(new_zh, jp_text) if new_zh else []
+        parts = [i.reason for i in issues] + [f"文风:{h}" for h in hints]
+        qa_text = " / ".join(parts) if parts else ("通过" if new_zh else "待翻译")
         self._populating = True
         try:
             if self.para_table.item(row, 1):
@@ -453,7 +472,9 @@ class ReviewView(QWidget):
                     self.para_table.item(row, 3).setText(new_zh)
                 names = glossary_pairs(self._state, confirmed_only=True)
                 issues = check_paragraph_qa(self._current_href, self._selected_pid, new_zh, jp_text, names)
-                qa_text = " / ".join(i.reason for i in issues) if issues else ("通过" if new_zh else "待翻译")
+                hints = collect_style_hints(new_zh, jp_text)
+                parts = [i.reason for i in issues] + [f"文风:{h}" for h in hints]
+                qa_text = " / ".join(parts) if parts else ("通过" if new_zh else "待翻译")
                 if self.para_table.item(row, 1):
                     self.para_table.item(row, 1).setText(qa_text)
                 self.cur_qa_label.setText(f"QA: {qa_text} (已保存)")
@@ -893,8 +914,13 @@ class SettingsView(QWidget):
             f"- 文风预设：{preset}\n\n"
             "请严格按以下四步推进：\n"
             "1. 调用 `init_book` 初始化书籍与章节分块；\n"
-            "2. 扫描全书人物与关键专有名词，调用 `lookup_official_lore` 优先联网检索 Bangumi / Wikipedia / 萌娘百科 的官方中文译名，再调用 `update_glossary` 锁定词表；\n"
-            "3. 循环调用 `get_next_translation_batch` 逐批获取原文、上下文与文风规范，运用自身推理完成清澄灵气的中文译文并调用 `submit_translation_batch` 提交（注意自查 QA 告警）；\n"
+            "2. 扫描全书人物与关键专有名词，调用 `lookup_official_lore` 优先联网检索 Bangumi / Wikipedia / 萌娘百科 的官方中文译名，再调用 `update_glossary` 一并锁定角色表（含 aliases 常见简称与声纹口吻）、术语表与 `style_profile`（全书基调、主视角口吻、人物互称规则、反复意象/双关）；\n"
+            "3. 循环调用 `get_next_translation_batch` 逐批获取原文、上下文与正反语感示范，遵循「简·信·达·雅 × 轻小说在场感」完成中文译文并调用 `submit_translation_batch` 提交：\n"
+            "   - 简（轻盈零疙瘩）：承前主语明晰处果断省略，器物五官不用“它/它们”；砍掉日语倒装因果（，是因为……）、解释壳（我是……的/……的状态经历）与“的”字长链；\n"
+            "   - 信（贴耳在场感与零假朋友）：紧贴视角人物呼吸、敬语松紧与改口留白，严防日汉假朋友（お湯≠汤水、床≠睡床、手紙≠手纸、勉強≠勉强、目蓋を開く≠睁开眼皮），日常寒暄依情境活译；\n"
+            "   - 达（流水短句与分镜微动作）：忘掉日语语序拆开长定语，将拟声拟态化成直击感官的小动作，守住文库本单行成段卡点与停顿留白；\n"
+            "   - 雅（少年活人声纹）：遮名可辨角色口吻与对手戏推拉，双拒网文伪文艺套词（一抹/悄然/不由得/眸底/勾起唇角）与老气散文/舞台腔（翕动/那一位/停步犹疑/用……口吻说道/发出……声音）；\n"
+            "   - 双重自检：同时核查回执中的 `qa_issues`（硬缺陷与假朋友误译）与 `style_hints`（翻译腔与文风病灶），命中真问题立即重顺对应 `pid` 并重交覆写；\n"
             "4. 全部章节完成后调用 `pack_translated_book` 导出横排中文 EPUB/TXT 与 qa_report.md。\n"
         )
 

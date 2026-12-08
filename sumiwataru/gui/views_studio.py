@@ -396,7 +396,22 @@ class StudioView(QWidget):
         self.preset_combo.setCurrentIndex(max(0, self.preset_combo.findData(cur_preset)))
         opt_grid.addWidget(self.preset_combo, 1, 1)
 
-        opt_grid.addWidget(QLabel("并发线程:"), 2, 0)
+        opt_grid.addWidget(QLabel("终审策略:"), 2, 0)
+        self.critic_combo = QComboBox()
+        self.critic_combo.setMinimumHeight(32)
+        self.critic_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.critic_combo.setMinimumContentsLength(12)
+        self.critic_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.critic_combo.addItem("智能质检门控 Targeted（精准修翻译腔/假朋友）", "targeted")
+        self.critic_combo.addItem("全段终审复核 All（最高质量，耗时略增）", "all")
+        self.critic_combo.addItem("关闭终审 Off（极速直出）", "off")
+        cur_critic = str(self._config.get("pipeline", {}).get("critic_mode", "targeted"))
+        if not self._config.get("pipeline", {}).get("enable_critic", True):
+            cur_critic = "off"
+        self.critic_combo.setCurrentIndex(max(0, self.critic_combo.findData(cur_critic)))
+        opt_grid.addWidget(self.critic_combo, 2, 1)
+
+        opt_grid.addWidget(QLabel("并发线程:"), 3, 0)
         conc_row = QHBoxLayout()
         conc_row.setSpacing(10)
         self.conc_slider = QSlider(Qt.Orientation.Horizontal)
@@ -412,7 +427,7 @@ class StudioView(QWidget):
         self.conc_spin.valueChanged.connect(self.conc_slider.setValue)
         conc_row.addWidget(self.conc_slider, 1)
         conc_row.addWidget(self.conc_spin)
-        opt_grid.addLayout(conc_row, 2, 1)
+        opt_grid.addLayout(conc_row, 3, 1)
         opts_l.addLayout(opt_grid)
 
         toggles_grid = QGridLayout()
@@ -427,10 +442,13 @@ class StudioView(QWidget):
         self.chk_web_lore.setChecked(bool(pipe_cfg.get("enable_web_lore_search", True)))
         self.chk_strip_ruby = QCheckBox("剥离假名注音 (<ruby>/<rt>)")
         self.chk_strip_ruby.setChecked(bool(epub_cfg.get("strip_furigana", True)))
+        self.chk_chapter_summary = QCheckBox("跨章连贯摘要（关闭可启用多章并发加速）")
+        self.chk_chapter_summary.setChecked(bool(pipe_cfg.get("enable_chapter_summary", True)))
         toggles_grid.addWidget(self.chk_bilingual, 0, 0)
         toggles_grid.addWidget(self.chk_horizontal, 0, 1)
         toggles_grid.addWidget(self.chk_web_lore, 1, 0)
         toggles_grid.addWidget(self.chk_strip_ruby, 1, 1)
+        toggles_grid.addWidget(self.chk_chapter_summary, 2, 0, 1, 2)
         opts_l.addLayout(toggles_grid)
 
         opts_l.addWidget(QLabel("自定义附加文风 / 译法要求（可选）:"))
@@ -849,6 +867,7 @@ class StudioView(QWidget):
         self._start_pipeline(extract_only=True)
 
     def _collect_run_config(self) -> dict[str, Any]:
+        critic_mode = str(self.critic_combo.currentData() or "targeted")
         cfg = {
             **self._config,
             "pipeline": {
@@ -856,6 +875,9 @@ class StudioView(QWidget):
                 "mode": str(self.mode_combo.currentData() or "turbo"),
                 "concurrency": int(self.conc_spin.value()),
                 "enable_web_lore_search": self.chk_web_lore.isChecked(),
+                "enable_chapter_summary": self.chk_chapter_summary.isChecked(),
+                "critic_mode": critic_mode,
+                "enable_critic": critic_mode != "off",
             },
             "epub": {
                 **(self._config.get("epub") or {}),

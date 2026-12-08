@@ -111,6 +111,34 @@ class LoreResult:
         )
 
 
+_VOLUME_SUFFIX_RE = re.compile(
+    r"[\s　]*(?:第?\s*[0-9０-９一二三四五六七八九十百]+[巻卷部集]|[（(]\s*(?:[0-9０-９]+|上|中|下|前編|後編|完)\s*[）)]|Vol\.?\s*\d+|[0-9０-９]+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_volume_suffix(title: str) -> str:
+    cleaned = _VOLUME_SUFFIX_RE.sub("", (title or "").strip()).strip()
+    return cleaned if len(cleaned) >= 2 else (title or "").strip()
+
+
+def _find_term_window_in_text(jp_term: str, text: str, before: int = 80, after: int = 140) -> str:
+    """Locate jp_term in text tolerating Japanese internal spaces (e.g. '真田 秋也' vs '真田秋也')."""
+    if not jp_term or not text:
+        return ""
+    idx = text.find(jp_term)
+    if idx >= 0:
+        return text[max(0, idx - before) : idx + len(jp_term) + after]
+    compact_term = re.sub(r"[\s　]+", "", jp_term)
+    if len(compact_term) < 2:
+        return ""
+    spaced_re = re.compile(r"[\s　]*".join(re.escape(ch) for ch in compact_term))
+    m = spaced_re.search(text)
+    if m:
+        return text[max(0, m.start() - before) : m.end() + after]
+    return ""
+
+
 def _normalize_match_key(text: str) -> str:
     return STRIP_PUNCT_RE.sub("", text or "").lower()
 
@@ -146,7 +174,8 @@ def _extract_zh_name_from_text(
     """Extract likely Simplified/Traditional Chinese official name from wiki/search result."""
     clean_t = _clean_title(title)
     text_blob = f"{title}\n{snippet}"
-    escaped_jp = re.escape(jp_term.strip()) if jp_term.strip() else ""
+    compact_jp = re.sub(r"[\s　]+", "", (jp_term or "").strip())
+    escaped_jp = r"[\s　]*".join(re.escape(ch) for ch in compact_jp) if compact_jp else ""
 
     # 1. Explicit Chinese translation statements (highest specificity in web snippets)
     explicit_patterns = [
@@ -308,36 +337,45 @@ class LoreSearcher:
     # ------------------------------------------------------------------
     # Source A: Bangumi API
     # ------------------------------------------------------------------
-    def _bgm_find_subject(self, query: str) -> dict[str, Any] | None:
+    def _bgm_find_subject(self, query: str, subject_type: int = 1) -> dict[str, Any] | None:
         key = query.strip()
         if not key:
             return None
+        cache_key = f"{subject_type}:{key}"
         with self._lock:
-            if key in self._bgm_subject_cache:
-                return self._bgm_subject_cache[key]
+            if cache_key in self._bgm_subject_cache:
+                return self._bgm_subject_cache[cache_key]
 
-        url = f"https://api.bgm.tv/search/subject/{quote(key)}?type=1"
-        resp = self._http_get(url, params={"responseGroup": "small"})
-        data = resp.json()
-        items = data.get("list") if isinstance(data, dict) else None
+        candidates_to_try = [key]
+        stripped = _strip_volume_suffix(key)
+        if stripped and stripped != key:
+            candidates_to_try.append(stripped)
+
         best_item: dict[str, Any] | None = None
-        best_score = 0.0
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                s = max(
-                    _score_text_similarity(key, str(item.get("name", ""))),
-                    _score_text_similarity(key, str(item.get("name_cn", ""))),
-                )
-                if s > best_score:
-                    best_score = s
-                    best_item = item
-            if best_item is None and items and isinstance(items[0], dict):
-                best_item = items[0]
+        for q in candidates_to_try:
+            url = f"https://api.bgm.tv/search/subject/{quote(q)}?type={subject_type}"
+            resp = self._http_get(url, params={"responseGroup": "small"})
+            data = resp.json()
+            items = data.get("list") if isinstance(data, dict) else None
+            best_score = 0.0
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    s = max(
+                        _score_text_similarity(q, str(item.get("name", ""))),
+                        _score_text_similarity(q, str(item.get("name_cn", ""))),
+                    )
+                    if s > best_score:
+                        best_score = s
+                        best_item = item
+                if best_item is None and items and isinstance(items[0], dict):
+                    best_item = items[0]
+            if best_item is not None:
+                break
 
         with self._lock:
-            self._bgm_subject_cache[key] = best_item
+            self._bgm_subject_cache[cache_key] = best_item
         return best_item
 
     def _bgm_get_subject_characters(self, subject_id: int) -> list[dict[str, Any]]:
@@ -393,11 +431,20 @@ class LoreSearcher:
                         )
                     )
 
-        # 2. Character search via book's Bangumi subject characters
+        # 2. Character search via book's Bangumi subject characters (try Novel type=1 first, then Anime type=2)
         if category == "character" and book_title:
-            subj = self._bgm_find_subject(book_title)
-            had_http_success = True
-            if subj and subj.get("id"):
+            for subj_type in (1, 2):
+                if candidates:
+                    break
+                try:
+                    subj = self._bgm_find_subject(book_title, subject_type=subj_type)
+                except Exception:
+                    if subj_type == 1:
+                        raise
+                    break
+                had_http_success = True
+                if not (subj and subj.get("id")):
+                    continue
                 subj_id = int(subj["id"])
                 for char in self._bgm_get_subject_characters(subj_id):
                     if not isinstance(char, dict):
@@ -536,7 +583,7 @@ class LoreSearcher:
         zh_title = ""
         text = ""
         try:
-            links = self._jawiki_to_zhwiki_titles(key)
+            links = self._jawiki_to_zhwiki_titles(_strip_volume_suffix(key))
             if links:
                 zh_title = links[0][1]
                 r = self._http_get(
@@ -545,7 +592,8 @@ class LoreSearcher:
                         "action": "query",
                         "prop": "extracts",
                         "explaintext": 1,
-                        "exchars": 6000,
+                        "exchars": 18000,
+                        "variant": "zh-cn",
                         "titles": zh_title,
                         "format": "json",
                     },
@@ -553,6 +601,8 @@ class LoreSearcher:
                 pages = ((r.json().get("query") or {}).get("pages") or {})
                 for p in pages.values():
                     if isinstance(p, dict) and p.get("extract"):
+                        if p.get("title"):
+                            zh_title = str(p["title"])
                         text = str(p["extract"])
                         break
         except Exception:
@@ -595,12 +645,11 @@ class LoreSearcher:
                         )
                     )
 
-        # 2. Scan book's zhwiki article for character/term mentions
+        # 2. Scan book's zhwiki article for character/term mentions (space-tolerant)
         if book_title and book_title != jp_term:
             zh_book_title, book_text = self._fetch_zhwiki_book_text(book_title)
-            if book_text and jp_term in book_text:
-                idx = book_text.find(jp_term)
-                window = book_text[max(0, idx - 80) : idx + len(jp_term) + 120]
+            window = _find_term_window_in_text(jp_term, book_text)
+            if window:
                 zh_name, sc = _extract_zh_name_from_text(jp_term, zh_book_title, window, book_title)
                 if _is_valid_zh_name(zh_name, jp_term):
                     url = f"https://zh.wikipedia.org/wiki/{quote(zh_book_title.replace(' ', '_'))}"
@@ -616,88 +665,94 @@ class LoreSearcher:
                     )
 
         # 3. Direct zh.wikipedia.org search (opensearch -> extracts or list=search)
-        search_q = f"{book_title} {jp_term}".strip() if book_title and book_title != jp_term else jp_term
-        os_resp = self._http_get(
-            "https://zh.wikipedia.org/w/api.php",
-            params={"action": "opensearch", "search": jp_term, "limit": 5, "format": "json"},
-        )
-        os_json = os_resp.json()
-        zh_titles = os_json[1] if isinstance(os_json, list) and len(os_json) >= 2 and isinstance(os_json[1], list) else []
-        zh_descs = os_json[2] if isinstance(os_json, list) and len(os_json) >= 3 and isinstance(os_json[2], list) else []
-        zh_urls = os_json[3] if isinstance(os_json, list) and len(os_json) >= 4 and isinstance(os_json[3], list) else []
+        try:
+            search_q = f"{book_title} {jp_term}".strip() if book_title and book_title != jp_term else jp_term
+            os_resp = self._http_get(
+                "https://zh.wikipedia.org/w/api.php",
+                params={"action": "opensearch", "search": jp_term, "limit": 5, "format": "json"},
+            )
+            os_json = os_resp.json()
+            zh_titles = os_json[1] if isinstance(os_json, list) and len(os_json) >= 2 and isinstance(os_json[1], list) else []
+            zh_descs = os_json[2] if isinstance(os_json, list) and len(os_json) >= 3 and isinstance(os_json[2], list) else []
+            zh_urls = os_json[3] if isinstance(os_json, list) and len(os_json) >= 4 and isinstance(os_json[3], list) else []
 
-        if zh_titles:
-            extracts_by_title: dict[str, str] = {}
-            try:
-                ex_resp = self._http_get(
+            if zh_titles:
+                extracts_by_title: dict[str, str] = {}
+                try:
+                    ex_resp = self._http_get(
+                        "https://zh.wikipedia.org/w/api.php",
+                        params={
+                            "action": "query",
+                            "prop": "extracts",
+                            "exintro": 1,
+                            "explaintext": 1,
+                            "exchars": 350,
+                            "variant": "zh-cn",
+                            "titles": "|".join(str(t) for t in zh_titles[:5]),
+                            "format": "json",
+                        },
+                    )
+                    ex_pages = (ex_resp.json().get("query") or {}).get("pages") or {}
+                    for p in ex_pages.values():
+                        if isinstance(p, dict) and p.get("title"):
+                            extracts_by_title[str(p["title"])] = str(p.get("extract", ""))
+                except Exception:
+                    pass
+
+                for idx, title in enumerate(zh_titles[:5]):
+                    t_str = str(title)
+                    snippet = extracts_by_title.get(t_str) or (str(zh_descs[idx]) if idx < len(zh_descs) else "")
+                    page_url = (
+                        str(zh_urls[idx])
+                        if idx < len(zh_urls) and zh_urls[idx]
+                        else f"https://zh.wikipedia.org/wiki/{quote(t_str.replace(' ', '_'))}"
+                    )
+                    zh_name, sc = _extract_zh_name_from_text(jp_term, t_str, snippet, book_title)
+                    if _is_valid_zh_name(zh_name, jp_term):
+                        candidates.append(
+                            LoreCandidate(
+                                title=t_str,
+                                zh_name=zh_name,
+                                snippet=snippet[:240],
+                                source="wikipedia",
+                                url=page_url,
+                                score=sc,
+                            )
+                        )
+            else:
+                # Full-text search on zhwiki when prefix opensearch yields nothing
+                sr_resp = self._http_get(
                     "https://zh.wikipedia.org/w/api.php",
                     params={
                         "action": "query",
-                        "prop": "extracts",
-                        "exintro": 1,
-                        "explaintext": 1,
-                        "exchars": 350,
-                        "titles": "|".join(str(t) for t in zh_titles[:5]),
+                        "list": "search",
+                        "srsearch": search_q,
+                        "srlimit": 5,
+                        "variant": "zh-cn",
                         "format": "json",
                     },
                 )
-                ex_pages = (ex_resp.json().get("query") or {}).get("pages") or {}
-                for p in ex_pages.values():
-                    if isinstance(p, dict) and p.get("title"):
-                        extracts_by_title[str(p["title"])] = str(p.get("extract", ""))
-            except Exception:
-                pass
-
-            for idx, title in enumerate(zh_titles[:5]):
-                t_str = str(title)
-                snippet = extracts_by_title.get(t_str) or (str(zh_descs[idx]) if idx < len(zh_descs) else "")
-                page_url = (
-                    str(zh_urls[idx])
-                    if idx < len(zh_urls) and zh_urls[idx]
-                    else f"https://zh.wikipedia.org/wiki/{quote(t_str.replace(' ', '_'))}"
-                )
-                zh_name, sc = _extract_zh_name_from_text(jp_term, t_str, snippet, book_title)
-                if _is_valid_zh_name(zh_name, jp_term):
-                    candidates.append(
-                        LoreCandidate(
-                            title=t_str,
-                            zh_name=zh_name,
-                            snippet=snippet[:240],
-                            source="wikipedia",
-                            url=page_url,
-                            score=sc,
+                hits = ((sr_resp.json().get("query") or {}).get("search") or [])
+                for hit in hits:
+                    if not isinstance(hit, dict):
+                        continue
+                    t_str = str(hit.get("title", ""))
+                    raw_snip = re.sub(r"<[^>]+>", "", str(hit.get("snippet", "")))
+                    zh_name, sc = _extract_zh_name_from_text(jp_term, t_str, raw_snip, book_title)
+                    if _is_valid_zh_name(zh_name, jp_term):
+                        candidates.append(
+                            LoreCandidate(
+                                title=t_str,
+                                zh_name=zh_name,
+                                snippet=raw_snip[:240],
+                                source="wikipedia",
+                                url=f"https://zh.wikipedia.org/wiki/{quote(t_str.replace(' ', '_'))}",
+                                score=sc,
+                            )
                         )
-                    )
-        else:
-            # Full-text search on zhwiki when prefix opensearch yields nothing
-            sr_resp = self._http_get(
-                "https://zh.wikipedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": search_q,
-                    "srlimit": 5,
-                    "format": "json",
-                },
-            )
-            hits = ((sr_resp.json().get("query") or {}).get("search") or [])
-            for hit in hits:
-                if not isinstance(hit, dict):
-                    continue
-                t_str = str(hit.get("title", ""))
-                raw_snip = re.sub(r"<[^>]+>", "", str(hit.get("snippet", "")))
-                zh_name, sc = _extract_zh_name_from_text(jp_term, t_str, raw_snip, book_title)
-                if _is_valid_zh_name(zh_name, jp_term):
-                    candidates.append(
-                        LoreCandidate(
-                            title=t_str,
-                            zh_name=zh_name,
-                            snippet=raw_snip[:240],
-                            source="wikipedia",
-                            url=f"https://zh.wikipedia.org/wiki/{quote(t_str.replace(' ', '_'))}",
-                            score=sc,
-                        )
-                    )
+        except Exception:
+            if not candidates:
+                raise
 
         return candidates
 
@@ -966,8 +1021,12 @@ class LoreSearcher:
         book_title: str,
         candidates: list[LoreCandidate],
     ) -> LoreCandidate | None:
-        if not self.llm_client or not self.lore_model or not candidates:
-            return candidates[0] if candidates else None
+        if not candidates:
+            return None
+        if not self.llm_client or not self.lore_model:
+            # Without LLM disambiguation, avoid auto-accepting noisy low-confidence fallback hits.
+            top = candidates[0]
+            return top if top.score >= 0.72 else None
         try:
             from sumiwataru.prompts import build_lore_disambiguation_prompts
 

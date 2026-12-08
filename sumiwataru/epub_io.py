@@ -175,6 +175,8 @@ def get_book_metadata(opf_path: Path | str, extract_dir: Path | str | None = Non
 
     for elem in root.iter():
         lname = _local_name(elem)
+        if not lname:
+            continue  # comments / processing instructions have no element tag
         text = "".join(elem.itertext()).strip()
         if lname == "title" and text:
             titles.append(text)
@@ -671,18 +673,48 @@ def convert_epub_to_horizontal(
                 html_path.write_text(patched, encoding="utf-8")
 
 
+_SCENE_BREAK_RE = re.compile(r"^[\s　*＊・･◇◇◆■□○●☆★―—\-＝=～~]{1,12}$")
+
+
+def _is_dialogue_paragraph(text: str) -> bool:
+    stripped = (text or "").strip()
+    return stripped.startswith(("「", "『", "“", "（"))
+
+
 def chunk_paragraphs(
     paragraphs: Iterable[ParagraphItem],
-    max_chars: int = 2200,
+    max_chars: int = 1600,
+    max_paragraphs: int | None = None,
 ) -> list[list[ParagraphItem]]:
-    """Group paragraphs into translation chunks bounded by max_chars."""
+    """Group paragraphs into bounded chunks by chars and paragraph count, preferring clean scene breaks."""
     chunks: list[list[ParagraphItem]] = []
     current: list[ParagraphItem] = []
     cur_len = 0
+    if max_paragraphs is None or int(max_paragraphs) <= 0:
+        # Auto-cap dialogue-heavy bursts while preserving explicit large-chunk callers.
+        para_limit = max(28, int(max_chars) // 45)
+    else:
+        para_limit = max(1, int(max_paragraphs))
+    soft_chars = int(max_chars * 0.72)
+    soft_paras = max(1, int(para_limit * 0.72))
 
     for p in paragraphs:
         p_len = len(p.text)
-        if current and cur_len + p_len > max_chars:
+        exceeds_chars = bool(current) and (cur_len + p_len > max_chars)
+        exceeds_paras = bool(current) and (len(current) >= para_limit)
+
+        at_soft_boundary = False
+        if current and not exceeds_chars and not exceeds_paras:
+            reached_soft = (cur_len >= soft_chars) or (len(current) >= soft_paras)
+            if reached_soft:
+                is_heading = p.tag_name in ("h1", "h2", "h3", "h4", "h5", "h6")
+                is_break = bool(_SCENE_BREAK_RE.match((p.text or "").strip()))
+                prev_dialogue = _is_dialogue_paragraph(current[-1].text)
+                cur_dialogue = _is_dialogue_paragraph(p.text)
+                if is_heading or is_break or (prev_dialogue and not cur_dialogue):
+                    at_soft_boundary = True
+
+        if exceeds_chars or exceeds_paras or at_soft_boundary:
             chunks.append(current)
             current = [p]
             cur_len = p_len
