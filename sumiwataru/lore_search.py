@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 import re
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
 
@@ -280,6 +281,7 @@ class LoreSearcher:
         timeout_sec: float | None = None,
         proxy: str | None = None,
         sources: list[str] | None = None,
+        stop_event: Any = None,
     ) -> None:
         cfg = search_cfg or {}
         if "search" in cfg and isinstance(cfg["search"], dict):
@@ -298,6 +300,7 @@ class LoreSearcher:
         self.llm_client = llm_client
         self.lore_model = lore_model
         self.state = state
+        self.stop_event = stop_event
 
         self.session = requests.Session()
         adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
@@ -1020,13 +1023,18 @@ class LoreSearcher:
         category: str,
         book_title: str,
         candidates: list[LoreCandidate],
+        stop_event: Any = None,
     ) -> LoreCandidate | None:
         if not candidates:
             return None
+        top = candidates[0]
+        fallback_pick = top if top.score >= 0.72 else None
         if not self.llm_client or not self.lore_model:
             # Without LLM disambiguation, avoid auto-accepting noisy low-confidence fallback hits.
-            top = candidates[0]
-            return top if top.score >= 0.72 else None
+            return fallback_pick
+        cancel = stop_event if stop_event is not None else self.stop_event
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("Lore disambiguation cancelled by stop_event")
         try:
             from sumiwataru.prompts import build_lore_disambiguation_prompts
 
@@ -1037,14 +1045,17 @@ class LoreSearcher:
                 book_title=book_title,
                 candidates=cand_dicts,
             )
-            res = self.llm_client.chat_json(
-                model=self.lore_model,
-                system_prompt=sys_p,
-                user_prompt=usr_p,
-                temperature=0.1,
-            )
+            call_kwargs: dict[str, Any] = {
+                "model": self.lore_model,
+                "system_prompt": sys_p,
+                "user_prompt": usr_p,
+                "temperature": 0.1,
+            }
+            if cancel is not None:
+                call_kwargs["stop_event"] = cancel
+            res = self.llm_client.chat_json(**call_kwargs)
             if not isinstance(res, dict):
-                return candidates[0]
+                return fallback_pick
             if res.get("found") is False:
                 return None
             picked_zh = str(res.get("zh_name") or "").strip()
@@ -1054,7 +1065,6 @@ class LoreSearcher:
                 if cand.zh_name == picked_zh:
                     return cand
             if _is_valid_zh_name(picked_zh, jp_term):
-                top = candidates[0]
                 return LoreCandidate(
                     title=top.title,
                     zh_name=picked_zh,
@@ -1063,9 +1073,11 @@ class LoreSearcher:
                     url=top.url,
                     score=max(top.score, 0.85),
                 )
+        except InterruptedError:
+            raise
         except Exception:
             pass
-        return candidates[0]
+        return fallback_pick
 
     def _check_cache(self, jp_term: str, book_title: str) -> LoreResult | None:
         if self.state is None or not hasattr(self.state, "get_lore_cache"):
@@ -1079,6 +1091,13 @@ class LoreSearcher:
         status = str(cached.get("status", ""))
         zh_name = str(cached.get("zh_name", "") or "")
         if status == "not_found" or not zh_name:
+            cached_at = cached.get("cached_at")
+            if cached_at is not None:
+                try:
+                    if (time.time() - float(cached_at)) > 86400.0:
+                        return None
+                except (TypeError, ValueError):
+                    pass
             return LoreResult.from_dict(cached, status_override="not_found")
         return LoreResult.from_dict(cached, status_override="cached")
 
@@ -1089,6 +1108,7 @@ class LoreSearcher:
             return
         payload = result.to_dict()
         payload["book_title"] = book_title
+        payload["cached_at"] = time.time()
         self.state.set_lore_cache(jp_term, payload)
 
     def search_term(
@@ -1180,7 +1200,8 @@ class LoreSearcher:
                 snippet="",
                 candidates=[],
             )
-            self._write_cache(term, book_title, not_found_res)
+            if not errors:
+                self._write_cache(term, book_title, not_found_res)
             return not_found_res
 
         chosen = self._disambiguate_with_llm(term, category, book_title, ranked)
@@ -1191,7 +1212,8 @@ class LoreSearcher:
                 status="not_found",
                 candidates=ranked,
             )
-            self._write_cache(term, book_title, not_found_res)
+            if not errors:
+                self._write_cache(term, book_title, not_found_res)
             return not_found_res
 
         res = LoreResult(

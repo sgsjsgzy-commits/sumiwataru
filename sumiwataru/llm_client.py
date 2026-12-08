@@ -16,6 +16,12 @@ from requests.adapters import HTTPAdapter
 ANTHROPIC_VERSION = "2023-06-01"
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 FENCE_EDGE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+THINK_PREFIX_RE = re.compile(r"^[\s\S]*?</think>", re.IGNORECASE)
+
+
+class LLMTruncatedError(RuntimeError):
+    """Raised when the LLM hits max output tokens before completing a valid JSON payload."""
 
 # Approximate USD per 1M tokens: (input_per_1m, output_per_1m)
 MODEL_PRICING_PER_M: dict[str, tuple[float, float]] = {
@@ -93,35 +99,100 @@ def _build_models_url(base_url: str, protocol: str) -> str:
     return f"{base}/models"
 
 
+def _iter_balanced_json_slices(text: str) -> list[str]:
+    """Return candidate top-level balanced {...} slices in appearance order."""
+    slices: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        depth = 0
+        in_string = False
+        escape = False
+        found_end = -1
+        for idx in range(start, n):
+            ch = text[idx]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    found_end = idx
+                    break
+        if found_end != -1:
+            slices.append(text[start : found_end + 1])
+            pos = found_end + 1
+        else:
+            end = text.rfind("}")
+            if end > start:
+                slices.append(text[start : end + 1])
+            else:
+                slices.append(text[start:])
+            break
+    return slices
+
+
 def _extract_balanced_json_slice(text: str) -> str:
-    start = text.find("{")
-    if start == -1:
-        return text
-    depth = 0
+    slices = _iter_balanced_json_slices(text)
+    return slices[0] if slices else text
+
+
+def _repair_unescaped_quotes(text: str) -> str:
+    """Secondary fallback: escape raw unescaped straight double-quotes inside JSON strings."""
+    out: list[str] = []
     in_string = False
     escape = False
-    for idx in range(start, len(text)):
-        ch = text[idx]
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
         if in_string:
             if escape:
+                out.append(ch)
                 escape = False
             elif ch == "\\":
+                out.append(ch)
                 escape = True
             elif ch == '"':
-                in_string = False
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                is_closing = False
+                if j >= n or text[j] in ":}]":
+                    is_closing = True
+                elif text[j] == ",":
+                    k = j + 1
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    if k < n and (text[k] in '"}]' or text[k] in "{[-0123456789tfn"):
+                        is_closing = True
+                if is_closing:
+                    out.append(ch)
+                    in_string = False
+                else:
+                    out.append('\\"')
+            else:
+                out.append(ch)
+            i += 1
             continue
+
         if ch == '"':
             in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : idx + 1]
-    end = text.rfind("}")
-    if end > start:
-        return text[start : end + 1]
-    return text[start:]
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _repair_json_text(text: str) -> str:
@@ -180,25 +251,40 @@ def parse_json_object(raw: str) -> dict[str, Any]:
     if not text:
         raise ValueError("Empty response when expecting JSON object")
 
-    candidates: list[str] = [text]
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
-    if fence_match:
-        candidates.append(fence_match.group(1).strip())
-    stripped_edges = FENCE_EDGE_RE.sub("", text).strip()
-    if stripped_edges and stripped_edges not in candidates:
-        candidates.append(stripped_edges)
+    no_think = THINK_BLOCK_RE.sub("", text).strip()
+    if "</think>" in no_think.lower():
+        no_think = THINK_PREFIX_RE.sub("", no_think).strip()
+
+    candidates: list[str] = []
+    for base in (no_think, text):
+        if not base:
+            continue
+        fence_matches = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", base, re.IGNORECASE)
+        for fm in reversed(fence_matches):
+            fm_s = fm.strip()
+            if fm_s and fm_s not in candidates:
+                candidates.append(fm_s)
+        if base not in candidates:
+            candidates.append(base)
+        stripped_edges = FENCE_EDGE_RE.sub("", base).strip()
+        if stripped_edges and stripped_edges not in candidates:
+            candidates.append(stripped_edges)
 
     last_err: Exception | None = None
     for cand in candidates:
-        sliced = _extract_balanced_json_slice(cand)
-        for attempt_text in (cand, sliced, _repair_json_text(sliced)):
-            try:
-                data = json.loads(attempt_text)
-                if isinstance(data, dict):
-                    return data
-                last_err = ValueError(f"Expected JSON object, got {type(data).__name__}")
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
+        slices = _iter_balanced_json_slices(cand)
+        # Prefer the last balanced slice if preamble contained a dummy {...} before the real payload.
+        ordered_slices = list(dict.fromkeys([cand, *reversed(slices), *slices]))
+        for piece in ordered_slices:
+            repaired = _repair_json_text(piece)
+            for attempt_text in (piece, repaired, _repair_unescaped_quotes(repaired)):
+                try:
+                    data = json.loads(attempt_text)
+                    if isinstance(data, dict):
+                        return data
+                    last_err = ValueError(f"Expected JSON object, got {type(data).__name__}")
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
 
     raise ValueError(f"Invalid JSON object: {last_err}")
 
@@ -368,9 +454,15 @@ class LLMClient:
         max_tokens: int | None,
     ) -> dict[str, Any]:
         if self.protocol == "anthropic":
+            lower_m = (model or "").lower()
+            default_max = (
+                4096
+                if any(tok in lower_m for tok in ("claude-3-opus", "claude-3-sonnet", "claude-2"))
+                else 8192
+            )
             payload: dict[str, Any] = {
                 "model": model,
-                "max_tokens": max_tokens or 4096,
+                "max_tokens": max_tokens or default_max,
                 "temperature": max(0.0, min(1.0, float(temperature))),
                 "messages": [{"role": "user", "content": user_prompt}],
             }
@@ -433,6 +525,14 @@ class LLMClient:
             text = choices[0].get("text") or ""
         return str(text).strip(), prompt_tokens, completion_tokens
 
+    def _is_response_truncated(self, data: dict[str, Any]) -> bool:
+        if self.protocol == "anthropic":
+            return str(data.get("stop_reason") or "").strip().lower() == "max_tokens"
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return False
+        return str(choices[0].get("finish_reason") or "").strip().lower() == "length"
+
     def _sleep_backoff(
         self,
         attempt: int,
@@ -451,7 +551,7 @@ class LLMClient:
         else:
             time.sleep(delay)
 
-    def _post_chat(
+    def _post_chat_with_meta(
         self,
         model: str,
         system_prompt: str,
@@ -461,7 +561,7 @@ class LLMClient:
         timeout: float | None = None,
         max_attempts: int | None = None,
         stop_event: threading.Event | None = None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         self._validate_credentials()
         url = _build_chat_url(self.base_url, self.protocol)
         headers = self._build_headers()
@@ -508,6 +608,7 @@ class LLMClient:
                 try:
                     data = resp.json()
                     text, p_tok, c_tok = self._extract_response_text_and_usage(data)
+                    truncated = self._is_response_truncated(data)
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
                     with self._stats_lock:
@@ -517,7 +618,7 @@ class LLMClient:
                         continue
                     break
                 self._record_usage(model, p_tok, c_tok)
-                return text
+                return text, truncated
 
             err_snippet = (resp.text or "").strip().replace("\n", " ")[:300]
             last_err = RuntimeError(f"HTTP {resp.status_code}: {err_snippet}")
@@ -536,6 +637,29 @@ class LLMClient:
             raise last_err
 
         raise RuntimeError(f"LLM request failed after {attempts} attempts: {last_err}")
+
+    def _post_chat(
+        self,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.3,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        max_attempts: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> str:
+        text, _ = self._post_chat_with_meta(
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            max_attempts=max_attempts,
+            stop_event=stop_event,
+        )
+        return text
 
     def chat_text(
         self,
@@ -568,16 +692,20 @@ class LLMClient:
         attempts = max(1, self.max_retries + 1)
         for attempt in range(1, attempts + 1):
             prompt = user_prompt
+            call_temp = float(temperature)
             if attempt > 1:
+                call_temp = max(0.0, float(temperature) * (0.6 ** (attempt - 1)))
+                err_hint = f"（错误摘要：{str(last_err)[:120]}）" if last_err else ""
                 prompt = (
                     f"{user_prompt}\n\n"
-                    "【重要格式修正】上一次响应未能解析为合法 JSON。请严格只输出一个完整合法的 JSON 对象，不要包含额外解释或未转义换行。"
+                    f"【重要格式修正】上一次响应未能解析为合法 JSON{err_hint}。"
+                    "请严格只输出一个完整合法的 JSON 对象，译文内引号请使用中文弯引号“”或正确转义，不要包含额外解释或未转义换行。"
                 )
-            raw = self._post_chat(
+            raw, truncated = self._post_chat_with_meta(
                 model=model,
                 system_prompt=system_prompt,
                 user_prompt=prompt,
-                temperature=temperature,
+                temperature=call_temp,
                 max_tokens=max_tokens,
                 stop_event=stop_event,
             )
@@ -585,6 +713,10 @@ class LLMClient:
                 return parse_json_object(raw)
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
+                if truncated:
+                    raise LLMTruncatedError(
+                        f"LLM output truncated before completing valid JSON: {exc}"
+                    ) from exc
         raise RuntimeError(f"Failed to parse valid JSON from LLM after {attempts} attempts: {last_err}")
 
     def list_models(self, timeout: float | None = None) -> list[str]:
