@@ -13,6 +13,7 @@ hidden_imports = sorted(
         "lxml._elementpath",
         "lxml.html",
         "yaml",
+        "filelock",
         "requests",
         "urllib3",
         "certifi",

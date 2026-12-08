@@ -117,6 +117,8 @@ class TestDocsAndPackaging(unittest.TestCase):
             "--model",
             "--proxy",
             "--rps",
+            "--version",
+            "-V",
         ):
             self.assertIn(flag, real_opt_strings)
             self.assertIn(flag, readme)
@@ -136,12 +138,16 @@ class TestDocsAndPackaging(unittest.TestCase):
         gi_path = REPO_ROOT / ".gitignore"
         ga_path = REPO_ROOT / ".gitattributes"
         lic_path = REPO_ROOT / "LICENSE"
+        changelog_path = REPO_ROOT / "CHANGELOG.md"
 
         self.assertFalse((REPO_ROOT / "packaging" / "shioriflow.spec").exists())
         self.assertFalse((REPO_ROOT / "shioriflow").exists())
 
-        for p in (spec_path, ps1_path, gh_path, pyproj_path, req_path, env_ex_path, gi_path, ga_path, lic_path):
+        for p in (spec_path, ps1_path, gh_path, pyproj_path, req_path, env_ex_path, gi_path, ga_path, lic_path, changelog_path):
             self.assertTrue(p.is_file(), f"Missing packaging/project file: {p}")
+
+        changelog_text = changelog_path.read_text(encoding="utf-8")
+        self.assertIn(f"v{sumiwataru.__version__}", changelog_text)
 
         ga_text = ga_path.read_text(encoding="utf-8")
         self.assertIn("*.py text eol=lf", ga_text)
@@ -160,6 +166,7 @@ class TestDocsAndPackaging(unittest.TestCase):
         self.assertIn("config.yaml", spec_text)
         self.assertIn("PyQt6", spec_text)
         self.assertIn("lxml", spec_text)
+        self.assertIn("filelock", spec_text)
         self.assertNotIn("shioriflow", spec_text.lower())
         for excluded in ("PyQt6.QtWebEngine", "matplotlib", "torch", "numpy", "pandas", "tkinter"):
             self.assertIn(excluded, spec_text)

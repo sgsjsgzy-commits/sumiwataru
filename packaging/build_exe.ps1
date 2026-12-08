@@ -28,6 +28,16 @@ if (-not $PythonExe) {
     }
 }
 
+$InitFile = Join-Path $RepoRoot "sumiwataru\__init__.py"
+$AppVersion = "unknown"
+if (Test-Path $InitFile) {
+    $VerMatch = Select-String -Path $InitFile -Pattern '__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if ($VerMatch) {
+        $AppVersion = $VerMatch.Matches[0].Groups[1].Value
+    }
+}
+
+Write-Host "[Sumiwataru] Version   : v$AppVersion"
 Write-Host "[Sumiwataru] Repo root : $RepoRoot"
 Write-Host "[Sumiwataru] Python    : $PythonExe"
 Write-Host "[Sumiwataru] Spec file : $SpecFile"

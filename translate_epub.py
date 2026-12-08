@@ -27,6 +27,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from sumiwataru import __version__
 from sumiwataru.config import (
     UserProfile,
     get_active_profile,
@@ -280,6 +281,12 @@ def _build_translate_parser() -> argparse.ArgumentParser:
             "  python translate_epub.py mcp                  启动纯标准库 stdio MCP 服务\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"澄渡 · Sumiwataru v{__version__}",
     )
     parser.add_argument("input_epub", type=Path, help="输入的日文 EPUB 或 TXT 文件路径")
     parser.add_argument("-o", "--output", type=Path, default=None, help="输出中文 EPUB/TXT 路径")

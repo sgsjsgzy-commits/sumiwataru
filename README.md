@@ -1,7 +1,7 @@
 # 澄渡 · Sumiwataru
 
-**清澄灵气流日语轻小说 EPUB 翻译器**  
-*High-Speed, High-Literary-Quality Japanese Light Novel Whole-Book AI Translation Workbench (EPUB & TXT)*
+**清澄灵气流日语轻小说 EPUB 翻译器 · `v2.1.0`**  
+*High-Speed, High-Literary-Quality Japanese Light Novel Whole-Book AI Translation Workbench (EPUB & TXT)* · [更新日志 (CHANGELOG)](CHANGELOG.md)
 
 **澄渡 · Sumiwataru**（仓库名 `sumiwataru`）是一款面向日语轻小说整本翻译的开源工作台，兼顾**工业级并发吞吐**与**清澈灵动的中文文学语感**。针对不同使用习惯，项目原生提供**双版本使用形态**：
 
@@ -29,7 +29,7 @@
 
 章末交接需要等待前一章完成。对可独立阅读的章节，可关闭 `pipeline.enable_chapter_summary` 以启用章间并发。每章内部按原文顺序翻译。模型漏回段落或返回空值时，程序只补请求有问题的段落。校对过的段落和有效的阶段译文会保存在断点里。
 
-| 同输入离线回归 | v1.0.1 | 此版本 |
+| 同输入离线回归 | v1.0.1 | v2.1.0 |
 | --- | ---: | ---: |
 | 首次模型响应中故意漏回或损坏的 100 段，经流程恢复为参考译文 | 0/100 | 100/100 |
 | 检出的样文问题（误用锁定译名、时长误译、对白漏引号、引号颠倒、抹平改口、把推测写成断言） | 0/6 | 6/6 |
@@ -83,8 +83,9 @@
 ├── gui_main.py                          # 桌面端 GUI 启动入口 (PyQt6)
 ├── translate_epub.py                    # 统一 CLI 入口（整本翻译 / gui / agent / mcp）
 ├── config.yaml                          # 默认流水线、排版、检索、标点与文风配置
-├── requirements.txt                     # 精简核心依赖 (PyQt6 / lxml / PyYAML / requests)
+├── requirements.txt                     # 精简核心依赖 (PyQt6 / lxml / PyYAML / requests / filelock)
 ├── pyproject.toml                       # 包配置与控制台/GUI 入口脚本定义 (sumiwataru-mcp / sumiwataru-gui)
+├── CHANGELOG.md                         # 版本演进与更新日志 (v2.1.0 / v1.0.1 / v1.0.0)
 ├── .env.example                         # 个人 API 与分层配模环境变量模板
 ├── sumiwataru/
 │   ├── __init__.py                      # 包导出与版本信息 (APP_NAME / APP_SUBTITLE)
@@ -119,7 +120,7 @@
    - **Releases 正式版下载**：前往 [sgsjsgzy-commits/sumiwataru Releases](https://github.com/sgsjsgzy-commits/sumiwataru/releases) 下载最新打包的 **`Sumiwataru.exe`**，双击即可运行，在「API 与模型配置」页面选择服务商预设并填入您的 API Key。
    - **Actions 最新构建产物下载 / 手动触发**：
      - 仓库已内置 [`.github/workflows/build-windows-exe.yml`](.github/workflows/build-windows-exe.yml)。
-     - 打开 GitHub 仓库的 **Actions → Build Windows EXE**：每次推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）会自动验证全部单元测试、构建 `Sumiwataru.exe` 并自动附加到 Release；也可在 Actions 页面点击 **Run workflow** 手动触发构建并下载 `Sumiwataru-Windows-x64` 产物压缩包。
+     - 打开 GitHub 仓库的 **Actions → Build Windows EXE**：每次推送 `v*` 标签（如 `git tag v2.1.0 && git push origin v2.1.0`）会自动验证全部单元测试、构建 `Sumiwataru.exe` 并自动附加到 Release；也可在 Actions 页面点击 **Run workflow** 手动触发构建并下载 `Sumiwataru-Windows-x64` 产物压缩包。
 2. **源码运行桌面客户端**
    ```bash
    git clone https://github.com/sgsjsgzy-commits/sumiwataru.git
@@ -177,6 +178,7 @@ python translate_epub.py novel.txt -o novel_zh.txt --preset snappy_banter --no-w
 - `--critic-mode {targeted,all,off}` / `--no-polish` / `--no-critic`：控制润色与终审策略
 - `--no-chapter-summary` / `--chunk-max-chars N`：关闭跨章摘要以启用多章高并发加速，或覆盖单分块最大字符数（默认 `1600`）
 - `--profile` / `--api-key` / `--base-url` / `--protocol {openai,anthropic}` / `--model` / `--proxy` / `--rps`：灵活覆盖 API 配置
+- `-V` / `--version`：打印当前版本号（如 `澄渡 · Sumiwataru v2.1.0`）
 
 ---
 
