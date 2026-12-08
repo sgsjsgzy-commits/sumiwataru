@@ -227,6 +227,7 @@ class TestAgentWorkflowAndMCP(unittest.TestCase):
                     {
                         "init_book",
                         "get_book_status",
+                        "scan_book_entities",
                         "lookup_official_lore",
                         "update_glossary",
                         "get_next_translation_batch",
