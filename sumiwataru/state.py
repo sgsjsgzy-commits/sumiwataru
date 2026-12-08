@@ -246,8 +246,21 @@ def _href_visible_at(entry_href: str, current_href: str | None, chapter_order: l
     """Anti-spoiler guard: return True only when entry_href is at or before current_href in chapter order."""
     if not entry_href or not current_href or entry_href == current_href:
         return True
-    if chapter_order and current_href in chapter_order and entry_href in chapter_order:
-        return chapter_order.index(entry_href) <= chapter_order.index(current_href)
+    if chapter_order and current_href in chapter_order:
+        cur_idx = chapter_order.index(current_href)
+        if entry_href in chapter_order:
+            return chapter_order.index(entry_href) <= cur_idx
+        norm_entry = entry_href.replace("\\", "/").strip()
+        base_entry = norm_entry.rsplit("/", 1)[-1]
+        matched_indices = [
+            idx
+            for idx, h in enumerate(chapter_order)
+            if h.replace("\\", "/").strip() == norm_entry
+            or h.replace("\\", "/").rsplit("/", 1)[-1] == base_entry
+        ]
+        if len(matched_indices) == 1:
+            return matched_indices[0] <= cur_idx
+        return False
     return True
 
 
@@ -1296,7 +1309,7 @@ class WorkState:
         filter_text: str | None = None,
         *,
         tiered: bool = False,
-        compact_limit: int = 40,
+        compact_limit: int = 18,
         chapter_href: str | None = None,
     ) -> str:
         with self._lock:
@@ -1314,7 +1327,7 @@ class WorkState:
             if prof["motifs_and_wordplay"]:
                 prof_lines.append("- 反复意象与双关备忘：" + "；".join(prof["motifs_and_wordplay"][:8]))
             if prof_lines:
-                lines.append("【全书文体与叙事定调】")
+                lines.append("【全书题材与称呼备忘（服从当前文风预设，以当下原文呼吸为准）】")
                 lines.extend(prof_lines)
 
             narrative_block = self.format_narrative_context_for_prompt(
@@ -1413,8 +1426,7 @@ class WorkState:
                     for jp_t, inf in other_terms
                     if inf.get("locked") or inf.get("source") in ("official_web", "user")
                 ]
-                extra_terms = priority_terms if len(other_terms) > 20 else other_terms
-                for jp_term, info in extra_terms[:compact_limit]:
+                for jp_term, info in priority_terms[:compact_limit]:
                     compact_items.append(f"{jp_term}->{info.get('zh_name', jp_term)}")
 
                 if compact_items:

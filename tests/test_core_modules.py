@@ -491,12 +491,52 @@ class TestCoreModules(unittest.TestCase):
         anaphora_zh = "“为了和我去动物园。为了和我去游乐园。为了和我逛祭典。为了和我去看电影。”"
         self.assertEqual(collect_style_hints(anaphora_zh, anaphora_jp), [])
 
-        # 7. Contrastive few-shot block renders 避坑 vs 活译
+        # 7. Default fused/polish prompts use positive-only few-shot (zero negative priming)
         _, usr_fused = build_fused_translate_prompts(
             [ParagraphItem("P0001", "「おはよう」", "p")], "", "", [], [], "lucid_grace"
         )
-        self.assertIn("避坑：", usr_fused)
+        self.assertNotIn("避坑：", usr_fused)
         self.assertIn("活译：", usr_fused)
+
+        # 8. Natural literary Chinese vocabulary must not false-flag style hints or Critic
+        for literary_zh in (
+            "雨声渐渐退远，唯独指尖残留的凉意，显得格外真切。",
+            "她径直朝窗边走去，不知为何心里泛起几分不安。",
+            "微风悄然拂过颊边，我被拜托保管这把钥匙，不由得放轻了脚步。",
+            "从某种程度上说，这或许也是件好事。",
+        ):
+            self.assertEqual(collect_style_hints(literary_zh), [], f"False positive on literary Chinese: {literary_zh}")
+            self.assertEqual(
+                needs_critic_review([ParagraphItem("L0001", "テスト文。", "p")], {"L0001": literary_zh}),
+                [],
+                f"Critic false positive on literary Chinese: {literary_zh}",
+            )
+
+        # 9. Critic glossary scope enforces unlocked characters but skips unlocked AI generic terms
+        ai_gloss = {
+            "characters": {"リノ": {"zh_name": "莉乃", "source": "ai", "locked": False}},
+            "terms": {"スクールバッグ": {"zh_name": "学校书包", "source": "ai", "locked": False}},
+        }
+        self.assertEqual(
+            needs_critic_review(
+                [ParagraphItem("T0001", "スクールバッグを抱えた。", "p")],
+                {"T0001": "她抱紧了书包。"},
+                glossary=ai_gloss,
+                confirmed_only=True,
+                include_unlocked_characters=True,
+            ),
+            [],
+        )
+        self.assertEqual(
+            needs_critic_review(
+                [ParagraphItem("T0002", "リノが笑った。", "p")],
+                {"T0002": "丽娜笑了。"},
+                glossary=ai_gloss,
+                confirmed_only=True,
+                include_unlocked_characters=True,
+            ),
+            ["T0002"],
+        )
 
 
 if __name__ == "__main__":

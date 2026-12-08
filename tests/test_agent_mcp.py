@@ -481,7 +481,10 @@ class TestAgentWorkflowAndMCP(unittest.TestCase):
             self.assertIn("电击文库青春校园", batch["glossary_text"])
             self.assertIn("爱川素直", batch["glossary_text"])
             self.assertIn("真田秋也", batch["glossary_text"])
-            self.assertIn("避坑：", batch["user_prompt"])
+            self.assertIn("活译：", batch["user_prompt"])
+            self.assertNotIn("避坑：", batch["user_prompt"])
+            self.assertLessEqual(len(batch["style"]["few_shot_examples"]), 3)
+            self.assertTrue(all("bad" not in ex for ex in batch["style"]["few_shot_examples"]))
 
 
 if __name__ == "__main__":

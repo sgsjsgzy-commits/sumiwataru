@@ -46,12 +46,11 @@ _JP_CALQUE_RE = re.compile(
     r"[，,]是因为[^。！？\n]{3,32}[。！？]"
     r"|(?:^|[，。])(?:我|他|她)是(?:喜欢|讨厌|知道|明白|相信|觉得|希望|习惯|打算)[^，。！？“”]{1,12}的[。！？]"
     r"|睁开眼皮|闭上眼皮|垂下眼皮"
-    r"|不知为何|换句话说|某种程度上|某种意义上|做到这里"
-    r"|被(?:要求|告知|命令|强迫|拜托)[^，。！？\n]{1,14}"
+    r"|做到这里"
 )
 _SIMILE_REPEAT_RE = re.compile(r"似的|的样子")
 _CLICHE_VOCAB_RE = re.compile(
-    r"一抹|几分(?!钟|钱|熟|之)|些许|悄然|俨然|不由得|眸底|眼底闪过|勾起唇角"
+    r"一抹|俨然|眸底|眼底闪过|勾起唇角"
     r"|恍若|蓦然|陡然|一丝(?:笑意|苦笑|哀伤|涟漪)"
 )
 _CLAUSE_TAIL_RE = TRANSLATIONESE_PATTERNS[2]
@@ -62,7 +61,7 @@ _STIFF_LN_KILLER_RE = re.compile(
     r"|[“「‘][^”」’]{1,6}[”」’]地发出"
     r"|老天爷啊|我的老天|瞧瞧你|该死的混蛋"
     r"|那一位(?=[，。、的])"
-    r"|停步犹疑|翕动|犹疑|唯独|径直|旋即|遂即|颇为|甚是|竟自|方才|予以|加以|就此而言"
+    r"|停步犹疑|翕动|旋即|遂即|竟自|予以|加以|就此而言"
 )
 
 _JP_SOUP_CTX_RE = re.compile(r"味噌汁|スープ|鍋|汁|だし|ラーメン")
@@ -407,7 +406,12 @@ def check_paragraph_qa(
     return issues
 
 
-def glossary_pairs(glossary: Any, *, confirmed_only: bool = False) -> list[tuple[str, str]]:
+def glossary_pairs(
+    glossary: Any,
+    *,
+    confirmed_only: bool = False,
+    include_unlocked_characters: bool = False,
+) -> list[tuple[str, str]]:
     """Extract (jp_key, zh_name) pairs from WorkState or glossary dict."""
     if glossary is None:
         return []
@@ -424,8 +428,10 @@ def glossary_pairs(glossary: Any, *, confirmed_only: bool = False) -> list[tuple
             if not jp_key or len(jp_key) < 2:
                 continue
             if isinstance(val, dict):
-                if confirmed_only and not (val.get("locked") or val.get("source") in ("user", "official_web")):
-                    continue
+                is_confirmed = bool(val.get("locked") or val.get("source") in ("user", "official_web"))
+                if confirmed_only and not is_confirmed:
+                    if not (include_unlocked_characters and section == "characters"):
+                        continue
                 zh_name = str(val.get("zh_name") or "").strip()
             elif isinstance(val, str) and not confirmed_only:
                 zh_name = val.strip()
@@ -461,7 +467,7 @@ def _analyze_style(text: str, source_jp: str = "") -> tuple[list[str], dict[str,
 
     hints: list[str] = []
 
-    dense_de_short = 16 <= len(zh) <= 55 and de_count >= 4 and (de_count / len(zh)) >= 0.11
+    dense_de_short = 16 <= len(zh) <= 55 and de_count >= 5 and (de_count / len(zh)) >= 0.14
     if (
         _TRIPLE_DE_RE.search(zh)
         or (len(zh) >= 24 and de_count >= 6 and (de_count / len(zh)) > 0.13)
@@ -495,13 +501,13 @@ def _analyze_style(text: str, source_jp: str = "") -> tuple[list[str], dict[str,
 
     jp_calque = bool(_JP_CALQUE_RE.search(zh))
     if jp_calque:
-        hints.append("疑似日式语序直译（如“，是因为……/我是……的/睁开眼皮/不知为何/被要求”），建议改按中文轻小说自然语序重顺")
+        hints.append("疑似日式语序直译（如“，是因为……/我是……的/睁开眼皮/做到这里”），建议改按中文轻小说自然语序重顺")
 
     if len(_SIMILE_REPEAT_RE.findall(zh)) >= 2:
         hints.append("比况词（“似的/的样子”）同段复沓，建议改用精准动词或具象白描")
 
     if len(_CLICHE_VOCAB_RE.findall(zh)) >= 2:
-        hints.append("伪文艺套词堆砌（如“一抹/几分/悄然/不由得/勾起唇角”），建议删净虚词改以具体细节落笔")
+        hints.append("浮夸套词堆砌（如“一抹/眸底/眼底闪过/勾起唇角”），建议删净虚词改以具体细节落笔")
 
     clause_tail_count = len(_CLAUSE_TAIL_RE.findall(zh))
     if clause_tail_count >= 2:
@@ -588,9 +594,14 @@ def needs_critic_review(
     glossary: Any = None,
     *,
     confirmed_only: bool = False,
+    include_unlocked_characters: bool = False,
 ) -> list[str]:
     """Fast deterministic quality gate returning PIDs that merit LLM Critic review."""
-    names = glossary_pairs(glossary, confirmed_only=confirmed_only)
+    names = glossary_pairs(
+        glossary,
+        confirmed_only=confirmed_only,
+        include_unlocked_characters=include_unlocked_characters,
+    )
     flagged_pids: list[str] = []
 
     for p in paragraphs:

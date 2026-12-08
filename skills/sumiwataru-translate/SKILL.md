@@ -17,7 +17,7 @@ You may drive the workflow through either:
 
 | Stage | MCP Tool (`sumiwataru`) | Agent CLI (`python translate_epub.py agent ...`) |
 | --- | --- | --- |
-| 1. Init book | `init_book` | `agent init <input_path> [-w <work_dir>] [--preset <id>] [--bilingual] [--no-strip-furigana] [--chunk-max-chars 1200] [--chunk-max-paragraphs 0]` |
+| 1. Init book | `init_book` | `agent init <input_path> [-w <work_dir>] [--preset <id>] [--bilingual] [--no-strip-furigana] [--chunk-max-chars 1600] [--chunk-max-paragraphs 0]` |
 | 1b. Pre-scan entities | `scan_book_entities` | `agent scan-entities -w <work_dir> [--top-k 30]` |
 | 2. Official lore lookup | `lookup_official_lore` | `agent lookup-lore -w <work_dir> [--terms ...] [--terms-json <json>] [--max-workers 6]` |
 | 2b. Lock glossary | `update_glossary` | `agent update-glossary -w <work_dir> [--characters-json <json\|path>] [--terms-json <json\|path>] [--style-profile-json <json\|path>] [--narrative-skeleton-json <json\|path>] [--no-lock]` |
@@ -26,7 +26,7 @@ You may drive the workflow through either:
 | 4a. Check status | `get_book_status` | `agent status -w <work_dir>` |
 | 4b. Pack book | `pack_translated_book` | `agent pack -w <work_dir> [-o <output_path>]` |
 
-Available literary style presets (`--preset`): `lucid_grace` (default, 清澄灵气流 · 简信达雅 · 青春透明感), `crisp_modern` (清爽现代流), `literary_cinematic` (文学电影感), `snappy_banter` (轻快吐槽流).
+Available literary style presets (`--preset`): `lucid_grace` (default, 清澄灵气流 · 清透灵动 · 呼吸留白), `crisp_modern` (清爽现代流), `literary_cinematic` (文学电影感), `snappy_banter` (轻快吐槽流).
 
 ---
 
@@ -53,18 +53,18 @@ Available literary style presets (`--preset`): `lucid_grace` (default, 清澄灵
 Loop until `get_next_translation_batch` returns `done: true` (`has_more: false`):
 
 1. **Fetch batch**: Call `get_next_translation_batch` (`batch_chunks: 1` or `2` depending on context size). Notice the payload already provides:
-   - `paragraphs`: list of `{pid, text, tag_name, has_inline_markup, scene_break_before}` (scene-bounded chunks, ~20–25 paragraphs each)
+   - `paragraphs`: list of `{pid, text, tag_name, has_inline_markup, scene_break_before}` (scene-bounded chunks, ~24–33 paragraphs each)
    - `glossary_text`: whole-book `style_profile` + tiered character voice sheets (full cards for active cast + compact quick-ref for remaining cast/locked terms)
    - `recent_summaries` includes the three most recent available summaries and up to two earlier matches for returning characters or terms. Use the viewpoint character's knowledge at the time of the scene.
-   - `context_before_jp` / `context_before_zh` pair up to 8 preceding paragraphs in reading order, including the previous chapter's ending. Use them to resolve a speaker change, a change of address, or a recurring phrase.
-   - `context_after_jp` provides up to 3 read-only following Japanese paragraphs (never translate or output them) to anticipate trailing speaker reveals or tone shifts.
-   - `style`: active preset principles and contrastive (`日文 / 避坑 / 活译`) few-shot examples
+   - `context_before_jp` / `context_before_zh` pair up to 5 preceding paragraphs in reading order, including the previous chapter's ending. Use them to resolve a speaker change, a change of address, or a recurring phrase.
+   - `context_after_jp` provides up to 2 read-only following Japanese paragraphs (never translate or output them) to anticipate trailing speaker reveals or tone shifts.
+   - `style`: active preset principles and positive (`日文 / 活译`) few-shot examples
    - `expected_output_schema.required_pids` and `is_last_chunk_of_chapter`
-2. **Translate with quality and fidelity** (default **清澄灵气流 `lucid_grace` — 简·信·达·雅 × 轻小说在场感**):
-   - **简 · 轻盈零疙瘩**：承前主语明晰处果断省略，器物与五官严禁写“它/它们”；砍掉日语因果倒装（“，是因为……”）、解释壳（“我是……的 / ……的经历 / 状态 / 这一事实”）与过密“的”字链，同时保住贴身脑内碎碎念与吐槽呼吸。
-   - **信 · 贴耳在场感与零假朋友**：借敬语松紧、授受方向、否定推测与改口停顿锁准施受与心理距离，只写视角人物此刻知晓之事；严防日汉假朋友（`お湯`=热水而非汤水、`床(ゆか)`=地板而非睡床、`手紙`=信件而非手纸、`勉強`=学习、`階段`=楼梯、`目蓋を開く`=睁眼而非睁开眼皮），日常寒暄依当场语境活译。
-   - **达 · 流水短句、分镜微动作与单行卡点**：彻底忘掉日语语序拆开长定语与连环“……的话/……的时候”，将拟声拟态化成直击感官的微动作，守住文库本单行成段卡点与翻页钩子，拒绝僵硬的“着。”收尾与“发出……的声音/用……的口吻说道”舞台腔。
-   - **雅 · 活人声纹与少年透明感**：遮名可辨地立住角色声纹（句幅、嘴硬方式、尾音与互称亲疏）和对手戏推拉空气感；双拒网文伪文艺套词（一抹/悄然/不由得/眸底/勾起唇角）与老气散文/译制片腔（翕动/那一位/犹疑/唯独/径直/予以/老天爷啊）。
+2. **Translate with quality and fidelity** (default **清澄灵气流 `lucid_grace` — 简·信·达·雅 × 呼吸留白**):
+   - **简 · 留白轻盈**：主语融进动作与视线流转里，承前省去多余代词，器物与五官不写“它/它们”；自然化开累赘长定语与僵硬解释壳，让句面清透得一口气顺读到底。
+   - **信 · 贴耳在场与零假朋友**：沿视角人物当下的视线、呼吸与知情边界落笔，借敬语松紧、授受方向、改口停顿与未说出口的半句话传出心理距离；严防日汉假朋友（`お湯`=热水而非汤水、`床(ゆか)`=地板而非睡床、`手紙`=信件而非手纸、`勉強`=学习、`階段`=楼梯、`目蓋を開く`=睁眼而非睁开眼皮）。
+   - **达 · 见人见境与呼吸节拍**：先在心里把画面、光影与微动作演活，再挑出最轻、最准、最有余韵的中文动词；短句与流水句错落成韵，守住单行停顿与翻页余味，摒弃生硬舞台腔。
+   - **雅 · 听声辨人与清透体温**：让每句对白带着角色自己的年龄、体温与分寸，遮名可辨；文笔比原稿更透亮灵动，平静的句子可以平静地收住，不沾浮夸伪文艺套词，也不写成干瘪口水白话。
 3. **Strict formatting rules**:
    - Return a 1:1 mapping for **every** `pid` in `required_pids`. Never omit, merge, split, or rename any `pid`.
    - Enforce every locked `glossary_text` translation consistently.
@@ -72,8 +72,8 @@ Loop until `get_next_translation_batch` returns `done: true` (`has_more: false`)
    - When `is_last_chunk_of_chapter` is `true`, pass a concise Chinese `summary` recording key events, changes of address, unresolved promises, and who holds a recurring object. Refresh the summary when revising a finished chapter.
 4. **Submit & self-audit QA + Style Hints**:
    - Call `submit_translation_batch` (or `agent submit` with `--translations-file`).
-   - Simultaneously inspect both **`qa_issue_count` / `qa_issues`** (hard defects: glossary deviations with kana boundary protection, JP→CN false friends such as `お湯→汤水` / `床→睡床` / `手紙→手纸`, dialogue punctuation/unclosed quotes, changed durations, self-correction or uncertainty drift, residual kana, untranslated lines, abnormal length ratios) and **`style_hint_count` / `style_hints`** (dense `的` chains, unnatural `它们`/pronoun clutter, Japanese syntax calques such as `，是因为……` / `我是……的` / `睁开眼皮` / `不知为何`, repetitive `似的/的样子`, nominalized shells, consecutive `……的话/……的时候`, pseudo-literary clichés, and dead stage/old-prose wording).
-   - If any flagged `pid` in `qa_issues` or `style_hints` reflects an actual defect or translationese flaw, immediately rephrase the whole sentence naturally in Chinese light novel cadence and re-submit `{pid: fixed_text}` to overwrite that checkpoint cleanly (refreshing `summary` when revising a finished chapter).
+   - Inspect **`qa_issue_count` / `qa_issues`** (hard defects: glossary deviations with kana boundary protection, JP→CN false friends such as `お湯→汤水` / `床→睡床` / `手紙→手纸`, dialogue punctuation/unclosed quotes, changed durations, self-correction or uncertainty drift, residual kana, untranslated lines, abnormal length ratios) and **`style_hint_count` / `style_hints`** (dense `的` chains, unnatural `它们`/pronoun clutter, genuine Japanese syntax calques such as `，是因为……` / `我是……的` / `睁开眼皮`, repetitive `似的/的样子`, nominalized shells, consecutive `……的话/……的时候`, overwrought clichés, and dead stage/dubbing-ese).
+   - Fix every true defect in `qa_issues`, and only revise `style_hints` when the sentence genuinely sounds stiff or translationese—preserve vivid, graceful prose rather than flattening it. Re-submit `{pid: fixed_text}` to overwrite that checkpoint cleanly (refreshing `summary` when revising a finished chapter).
 
 ### Step 4 — Final Status Verification & Pack Output
 1. Call `get_book_status` (or `agent status`) and confirm `remaining_paragraphs == 0`.

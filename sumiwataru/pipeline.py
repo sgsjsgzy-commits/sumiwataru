@@ -695,8 +695,8 @@ class TranslationRunner:
 
         chapter_pos_by_pid = {p.pid: idx for idx, p in enumerate(chapter.paragraphs)}
         pipe_cfg = self.cfg.get("pipeline", {})
-        ctx_limit = max(0, int(pipe_cfg.get("context_window_paragraphs", 8)))
-        lookahead_limit = max(0, int(pipe_cfg.get("lookahead_paragraphs", 3)))
+        ctx_limit = max(0, int(pipe_cfg.get("context_window_paragraphs", 5)))
+        lookahead_limit = max(0, int(pipe_cfg.get("lookahead_paragraphs", 2)))
         attempts = 1 + max(0, int(pipe_cfg.get("max_retries", 3)))
 
         def _bisect_missing(missing_rows: list[ParagraphItem], reason: str) -> None:
@@ -811,10 +811,10 @@ class TranslationRunner:
         style = self.cfg.get("style", {})
         punct = self.cfg.get("punctuation", {})
         ctx_jp, ctx_zh = paragraph_context(
-            chapter.paragraphs, cache, position, int(pipe.get("context_window_paragraphs", 8)), previous,
+            chapter.paragraphs, cache, position, int(pipe.get("context_window_paragraphs", 5)), previous,
         )
         ctx_after = paragraph_lookahead(
-            chapter.paragraphs, position + len(batch), int(pipe.get("lookahead_paragraphs", 3)), next_paragraphs,
+            chapter.paragraphs, position + len(batch), int(pipe.get("lookahead_paragraphs", 2)), next_paragraphs,
         )
         source = "\n".join([*ctx_jp, *(p.text for p in batch), *ctx_after])
         glossary = self._format_glossary_adaptive(state, source, chapter_href=chapter.href)
@@ -867,11 +867,17 @@ class TranslationRunner:
             if mode == "precision" or critic_mode == "all":
                 review = list(final)
             else:
-                review = needs_critic_review(batch, final, glossary=state, confirmed_only=False)
+                review = needs_critic_review(
+                    batch,
+                    final,
+                    glossary=state,
+                    confirmed_only=True,
+                    include_unlocked_characters=True,
+                )
         if review:
             self._check_pause_stop()
-            # Keep Critic concern generation aligned with needs_critic_review's glossary scope.
-            names = glossary_pairs(state, confirmed_only=False)
+            # Keep Critic concern generation aligned with needs_critic_review (confirmed entries + character consistency).
+            names = glossary_pairs(state, confirmed_only=True, include_unlocked_characters=True)
             source_by_pid = {p.pid: p.text for p in batch}
             qa_concerns: dict[str, list[str]] = {}
             style_concerns: dict[str, list[str]] = {}
@@ -891,7 +897,7 @@ class TranslationRunner:
             try:
                 response = self.llm.chat_json(
                     model=self.models["critic"], system_prompt=system, user_prompt=prompt,
-                    temperature=get_temperature(self.cfg, "critic", 0.22), stop_event=self._cancel_signal,
+                    temperature=get_temperature(self.cfg, "critic", 0.28), stop_event=self._cancel_signal,
                 )
             except (_RunStopped, InterruptedError):
                 raise
@@ -970,7 +976,7 @@ class TranslationRunner:
         concurrency = max(1, int(concurrency_override or pipe.get("concurrency", 6)))
         use_summaries = mode != "fast" and bool(pipe.get("enable_chapter_summary", True))
         parallel_continuity = mode != "fast" and bool(pipe.get("parallel_chapter_continuity", False))
-        limit = max(0, int(pipe.get("context_window_paragraphs", 8)))
+        limit = max(0, int(pipe.get("context_window_paragraphs", 5)))
         spine = book_chapters if book_chapters is not None else chapters
         state.set_chapter_order([ch.href for ch in spine])
         predecessor: dict[str, ChapterDoc] = {}
@@ -982,7 +988,7 @@ class TranslationRunner:
                 last_story_ch = ch
         self._reset_counters()
         self._total_chapters = len(chapters)
-        chunk_max_chars = int(pipe.get("chunk_max_chars", 1200))
+        chunk_max_chars = int(pipe.get("chunk_max_chars", 1600))
         chunk_max_paras = int(pipe.get("chunk_max_paragraphs", 0)) or None
         chunks = {
             ch.href: chunk_paragraphs(ch.paragraphs, chunk_max_chars, chunk_max_paras)

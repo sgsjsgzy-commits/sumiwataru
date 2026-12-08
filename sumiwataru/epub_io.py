@@ -848,7 +848,7 @@ def _is_dialogue_paragraph(text: str) -> bool:
 
 def chunk_paragraphs(
     paragraphs: Iterable[ParagraphItem],
-    max_chars: int = 1200,
+    max_chars: int = 1600,
     max_paragraphs: int | None = None,
 ) -> list[list[ParagraphItem]]:
     """Group paragraphs into bounded chunks by chars and paragraph count, preferring clean scene breaks."""
@@ -856,14 +856,14 @@ def chunk_paragraphs(
     current: list[ParagraphItem] = []
     cur_len = 0
     if max_paragraphs is None or int(max_paragraphs) <= 0:
-        # Auto-cap dialogue-heavy bursts (~25 paras at 1200 chars, ~33 at 1600) while preserving large-chunk callers.
-        para_limit = max(22, int(max_chars) // 48)
+        # Auto-cap dialogue-heavy bursts (~33 paras at 1600 chars, ~25 at 1200) while preserving scene continuity.
+        para_limit = max(24, int(max_chars) // 48)
     else:
         para_limit = max(1, int(max_paragraphs))
-    soft_chars = int(max_chars * 0.72)
-    soft_paras = max(1, int(para_limit * 0.72))
-    scene_min_chars = min(200, int(max_chars * 0.25))
-    scene_min_paras = min(4, para_limit)
+    soft_chars = int(max_chars * 0.78)
+    soft_paras = max(1, int(para_limit * 0.78))
+    scene_min_chars = min(260, int(max_chars * 0.25))
+    scene_min_paras = min(6, para_limit)
 
     for p in paragraphs:
         p_len = len(p.text)

@@ -27,7 +27,11 @@
   - Keep `schema_version: 2`. Optional fields (`narrative_skeleton`, character `relationship_stages`) default cleanly when loading legacy workspaces.
   - Entries with `locked=True` or `source in ("user", "official_web")` MUST NEVER have their `zh_name` overwritten by AI extraction, Phase 1.5 consolidation, or post-chapter dynamic updates.
   - Deterministic deduplication MUST NOT merge an ambiguous surname (e.g., `真田`) when multiple distinct canonical characters share that surname (`真田秋也`, `真田美咲`).
-- **Anti-spoiler visibility**: `relationship_stages`, `foreshadowing_items`, `recurring_quotes`, and `address_shifts` tagged with `from_href`/`first_href`/`href` MUST only render when that chapter is `<= current_href` in `chapter_order`.
+- **Anti-spoiler visibility**: `relationship_stages`, `foreshadowing_items`, `recurring_quotes`, and `address_shifts` tagged with `from_href`/`first_href`/`href` MUST only render when that chapter is `<= current_href` in `chapter_order` (including normalized basename matching; fail-closed when `chapter_order` is active and `entry_href` cannot be resolved).
+- **Literary quality & positive-first prompt hygiene**:
+  - Default translation prompts (`build_fused_translate_prompts`, `build_polish_prompts`) and `agent_workflow.get_next_batch` MUST render positive-only few-shot examples (`max_contrastive=0`, stripping `bad` keys in Agent/MCP output) to avoid negative priming.
+  - Default chunking & context budget (`chunk_max_chars=1600`, `context_window_paragraphs=5`, `lookahead_paragraphs=2`, `compact_limit=18`, `temperature_critic=0.28`) MUST preserve scene continuity and healthy target-text signal-to-noise ratio.
+  - `postprocess.py` style regexes MUST NOT flag normal literary Chinese expressions (`唯独`, `径直`, `不知为何`, `几分`, `些许`, `不由得`, `悄然`, natural passive phrases); Critic glossary scope in `pipeline.py` uses `confirmed_only=True, include_unlocked_characters=True` so unlocked AI term guesses never force-overwrite natural prose.
 - **Prompt mock-routing safety**:
   - Phase 1.5 consolidation prompts (`build_book_consolidation_prompts`) MUST NOT contain `"抽取"`, `"提炼"`, `"终审"`, `'"characters"'`, `'"fixes"'`, or `[Pxxxx]` markers.
   - `build_chapter_summary_prompts` MUST keep `"概括以下章节"` in `user_prompt` and MUST NOT include `"终审"` in `system_prompt`. `parse_chapter_summary_response` MUST accept plain text, tagged lines, and JSON seamlessly.

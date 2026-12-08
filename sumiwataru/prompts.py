@@ -11,16 +11,15 @@ from .epub_io import ParagraphItem
 
 
 NARRATIVE_GUIDE = (
-    "【轻小说译笔底层铁律（简 · 信 · 达 · 雅）】\n"
-    "- 简：心中理清施受，落笔顺应汉语承前省主语，器物与五官一概不用「它/它们」；砍掉日式因果倒装（……是因为……）、解释壳（我是……的/……的经历/状态）和多余“的”字链，绝不把轻快文库本写沉。\n"
-    "- 信：贴紧当下视角人物的呼吸与知情边界，靠敬语松紧、授受方向、否定推测和改口停顿传出心理距离；严防日汉假朋友（お湯=热水而非汤水、床=地板而非睡床、手紙=信而非手纸、勉強=学习、目蓋を開く=睁眼而非睁开眼皮），日常寒暄依情境活译。\n"
-    "- 达：忘掉日语语序，把长定语和连环「……的时候/……的话」拆成顺口流水短句；将拟声拟态化成直击感官的分镜微动作，守住单行成段卡点与停顿留白；忌「着。」僵硬收尾与「发出……声音/用……口吻说道」舞台腔。\n"
-    "- 雅：遮名可辨地立住角色声纹（句幅、尾音、互称与脑内碎碎念体温），写出真少年少女的活人感与对手戏推拉；双拒网文伪文艺套词（一抹/悄然/不由得/眸底/勾起唇角）与老气散文词（翕动/犹疑/唯独/径直/那一位/予以）。"
+    "【轻小说叙事心法（简 · 信 · 达 · 雅）】\n"
+    "- 简：主语融进动作与视线流转里，顺应汉语承前省主语，器物与五官不用「它/它们」；化开累赘长定语与僵硬解释壳，保持句面清透。\n"
+    "- 信：沿此刻视角人物的视线、呼吸与知情边界落笔，借敬语松紧、授受方向、改口停顿与未说出口的半句话传出心理距离；严防日汉假朋友（お湯=热水、床=地板、手紙=信）。\n"
+    "- 达：放下日语语序，把画面光影、拟声拟态落成精准轻巧的微动作与流水短句，留住单行卡点与翻页余韵，摒弃生硬舞台腔。\n"
+    "- 雅：遮名可辨地立住角色声纹与年龄体温，平静的句子平静地收住；文笔透亮鲜活，不沾浮夸伪文艺套词，也不写干瘪口水白话。"
 )
 
 COMPACT_NARRATIVE_FOOTER = (
-    "【底层红线】承前省主语，器物五官禁用「它/它们」；严防假朋友（お湯=热水、床=地板、手紙=信、勉強=学习、目蓋を開く=睁眼）；"
-    "忌「着。」收尾、舞台腔与伪文艺/老气词（一抹/悄然/不由得/眸底/勾起唇角/翕动/犹疑/唯独/径直/那一位/予以）。"
+    "【叙事克制】只写此刻人物已知之事，原文隐去的悬念与未说出口的意思留给读者；摒弃生硬舞台腔，示例仅作语感参考。"
 )
 
 
@@ -202,9 +201,9 @@ def _format_examples_block(
     examples: list[dict[str, str]],
     *,
     max_examples: int = 3,
-    max_contrastive: int = 1,
+    max_contrastive: int = 0,
 ) -> str:
-    """Render a lean, balanced subset of examples (at most `max_contrastive` bad->good contrasts)."""
+    """Render a lean, positive-first subset of examples (contrastive bad->good only when explicitly requested)."""
     valid = [
         ex for ex in examples
         if str(ex.get("jp") or "").strip() or str(ex.get("zh") or "").strip()
@@ -502,13 +501,13 @@ def build_fused_translate_prompts(
 ) -> tuple[str, str]:
     """Build single-pass high-quality prompt fusing faithful subject resolution, style principles, and lean few-shot."""
     preset_name, voice_guide, examples = resolve_style_preset(style_cfg)
-    examples_block = _format_examples_block(examples, max_examples=3, max_contrastive=1)
+    examples_block = _format_examples_block(examples, max_examples=3, max_contrastive=0)
 
     system_prompt = (
-        f"你是口碑极佳的日系轻小说文库译者，正在以【{preset_name}】执行一次成稿翻译。\n"
-        "下笔按三步走：先吃透每段省略的主语、施受、敬语温度与潜台词；再彻底忘掉日语语序，直接用年轻顺口的中文轻小说母语直写（顺应承前省略、杜绝器物「它/它们」与生硬直译）；最后轻声默读，削去翻译腔与书面疙瘩，留住少年少女的脑内碎碎念、活人声纹、分镜微动作与单行卡点。\n"
+        f"你是兼具精准日语功底与文字灵气的资深轻小说译者，正在以【{preset_name}】执行一次成稿翻译。\n"
+        "先吃透省略的主语、施受与潜台词，再放下日语语序，顺应承前省略、不写器物「它/它们」，用清透鲜活的中文母语直写，默读一遍确认有呼吸感。\n"
         f"{voice_guide}\n"
-        "格式铁律：严格遵守词表锁定译名；对话用中文弯引号（“”），内嵌引用用单引号（‘’）或书名号（《》）；按输入段落 ID 一一对应返回严格 JSON，绝不漏段、合并或翻译预览行。"
+        "格式：严守词表锁定译名；对话用中文弯引号（“”），内嵌引用用单引号（‘’）或书名号（《》）；按【待译段落】ID 一一对应返回严格 JSON，勿译预览行。"
     )
 
     paired_ctx_block = _format_paired_context(context_before_jp, context_before_zh, "（本章开头，暂无前文）")
@@ -549,10 +548,10 @@ def build_draft_prompts(
     """Build Pass 1 faithful draft translation prompts (v4 compatible)."""
     system_prompt = (
         "你是资深日系轻小说译者，正在执行【初译】阶段。\n"
-        "本阶段核心目标是「准、顺、活」：先把原意吃透，同时保住轻小说鲜活底色，不压平成干瘪机翻：\n"
-        "1. 借敬语松紧、授受方向与上下文锁准动作施受、说话人、细节、时长与否定推测，严守词表译名，严防日汉假朋友（お湯≠汤水、床≠床、手紙≠手纸），绝不脑补原文未写的因果。\n"
-        "2. 落笔顺应汉语承前省略，不堆砌「我/他/她」与器物五官「它/它们」，直接拆开日语长定语与倒装因果。\n"
-        "3. 初译就保留主角吐槽口吻、对白尾音分寸、拟声微动作与单行短句节拍，为润色留出好胚子。\n"
+        "本阶段讲究「准、顺、活」：吃透原意的同时保住鲜活语感，不写僵硬机翻：\n"
+        "1. 结合敬语松紧、授受方向与上下文理清施受、说话人、细节、时长与推测，严守词表译名，严防假朋友（お湯=热水、床=地板、手紙=信），不脑补原文未写的因果。\n"
+        "2. 顺应汉语承前省略，不堆砌人称代词与器物「它/它们」，自然化开日语长定语。\n"
+        "3. 初译就保留对白尾音、心理吐槽呼吸、拟声微动作与单行节拍，为后续润色留好胚子。\n"
         "4. 对话使用中文弯引号（“”），内嵌引用使用单引号（‘’）或书名号（《》），按段落 ID 返回严格 JSON。"
     )
 
@@ -594,14 +593,13 @@ def build_polish_prompts(
 ) -> tuple[str, str]:
     """Build Pass 2 literary polish prompts (v4 compatible)."""
     preset_name, voice_guide, examples = resolve_style_preset(style_cfg)
-    examples_block = _format_examples_block(examples, max_examples=3, max_contrastive=1)
+    examples_block = _format_examples_block(examples, max_examples=3, max_contrastive=0)
 
     system_prompt = (
-        f"你是王牌日系轻小说文库主编，正在把初译稿按【{preset_name}】打磨成让人翻页停不下来的出版级中文定稿。\n"
-        "请并看日文原句与初译：你不是在做保守勘误，而是要彻底洗掉残留的翻译腔、书面报告腔与死板舞台腔，让每一句都像中文原生精品轻小说般自然流动。\n"
-        "重点盯紧四件事：削掉多余代词与「它/它们」（简）、守死原意细节与假朋友零误译（信）、拆顺日语语序并唤醒分镜微动作（达）、立住少年少女遮名可辨的对白声纹与脑内吐槽体温（雅）。\n"
+        f"你是极具文字灵气的轻小说中文主编，正在将初译打磨成【{preset_name}】出版级定稿。\n"
+        "并看日文原句与初译：在严守原意、伏笔与情绪浓度的前提下，化开残留日语语序、省去多余代词与器物「它/它们」，让微动作与声纹清透流动、余韵自然。\n"
         f"{voice_guide}\n"
-        "对话用中文弯引号（“”），内嵌引用用单引号（‘’）或书名号（《》），按段落 ID 返回严格 JSON。"
+        "格式：对话用中文弯引号（“”），内嵌引用用单引号（‘’）或书名号（《》），按段落 ID 返回严格 JSON。"
     )
 
     paired_lines: list[str] = []
@@ -646,17 +644,16 @@ def build_critic_prompts(
     context_after_jp: list[str] | str | None = None,
     review_pids: list[str] | None = None,
     concerns: dict[str, list[str]] | None = None,
-    neighbor_radius: int = 2,
+    neighbor_radius: int = 3,
 ) -> tuple[str, str]:
     """Build Pass 2.5 faithfulness & drift critic prompts with focused local review windows."""
     _, voice_guide, _ = resolve_style_preset(style_cfg)
 
     system_prompt = (
-        "你是资深轻小说文库终审编辑。请对照日文原稿轻声默读译文，从【简 · 信 · 达 · 雅】四维做精准精修。\n"
-        "处理原则：\n"
-        "1. 优先彻底修好【重点复核与告警】中标出的硬错（词表漏译、时长/改口/推测偏差、假名残留、日汉假朋友）与翻译腔病灶（倒装因果、连串的字、舞台腔如「用……口吻说道/发出……声音」、老气书面词）；改写翻译腔时请果断按中文母语重顺整句，不要只抠换一两个字却留着僵硬语序。\n"
-        "2. 仅修改【允许修改的段落 ID】中确有问题或读来拗口的段落并写入 fixes；标为（邻句参考）的段落与已经清透鲜活的段落原样保留。\n"
-        "3. 严禁把鲜活的少年少女吐槽、口语停顿、单行留白“修”成端着架子的书面腔，且禁止改出新的假名残留、引号失衡或词表偏差。"
+        "你是轻小说译本终审编辑。请对照日文原稿轻声默读译文，从【简 · 信 · 达 · 雅】四维把关，坚持「只修真病、护住文气、点到为止」：\n"
+        "1. 优先修净【重点复核与告警】中确属硬错（词表偏差、时长/改口/推测失真、假名残留、日汉假朋友）与明显翻译腔/舞台腔（如「用……口吻说道/发出……声音」）；重顺病句时保持清透自然的中文呼吸，切勿把顺畅的句子生硬改平。\n"
+        "2. 仅修改【允许修改的段落 ID】中确有缺陷或明显拗口的段落并写入 fixes；标为（邻句参考）的段落与已经清透灵动、有画面感或情绪余韵的段落原样保留。\n"
+        "3. 严禁把鲜活的少年少女吐槽、口语停顿、单行留白或优美描写修成干瘪老气的书面腔，且禁止改出新的假名残留、引号失衡或词表偏差。"
     )
 
     review_set = set(review_pids) if review_pids is not None else None

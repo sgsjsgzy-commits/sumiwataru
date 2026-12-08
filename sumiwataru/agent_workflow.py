@@ -160,7 +160,7 @@ def init_book_workspace(
     preset: str = "lucid_grace",
     strip_furigana: bool = True,
     bilingual: bool = False,
-    chunk_max_chars: int = 1200,
+    chunk_max_chars: int = 1600,
     chunk_max_paragraphs: int = 0,
 ) -> dict[str, Any]:
     """Unpack EPUB or split TXT book, extract metadata, chunk chapters, and build manifest.json."""
@@ -183,8 +183,8 @@ def init_book_workspace(
     pipe_cfg = cfg.get("pipeline") or {}
     force_horizontal = bool(epub_cfg.get("force_horizontal", True))
     target_lang = str(epub_cfg.get("target_lang", "zh-CN"))
-    ctx_window = int(pipe_cfg.get("context_window_paragraphs", 8))
-    lookahead_window = int(pipe_cfg.get("lookahead_paragraphs", 3))
+    ctx_window = int(pipe_cfg.get("context_window_paragraphs", 5))
+    lookahead_window = int(pipe_cfg.get("lookahead_paragraphs", 2))
     chosen_preset = preset if preset in STYLE_PRESETS else "lucid_grace"
 
     chapters: list[ChapterDoc] = []
@@ -827,8 +827,8 @@ def get_next_batch(
     included = {p.pid for p in batch_paras}
 
     settings = manifest.get("settings") or {}
-    ctx_size = int(settings.get("context_window_paragraphs", 8))
-    lookahead_size = int(settings.get("lookahead_paragraphs", 3))
+    ctx_size = int(settings.get("context_window_paragraphs", 5))
+    lookahead_size = int(settings.get("lookahead_paragraphs", 2))
     ch_kind = str(
         target_chapter.get("chapter_kind")
         or classify_chapter_kind(target_chapter["href"], target_chapter.get("title", ""), all_paras)
@@ -860,6 +860,18 @@ def get_next_batch(
     style_cfg["active_preset"] = preset_id
 
     preset_name, voice_guide, few_shot_examples = resolve_style_preset(style_cfg)
+    # Expose a lean, positive-only subset (no negative `bad` priming) to Agent/MCP callers.
+    valid_examples = [
+        {"jp": str(ex.get("jp") or "").strip(), "zh": str(ex.get("zh") or "").strip()}
+        for ex in few_shot_examples
+        if str(ex.get("jp") or "").strip() or str(ex.get("zh") or "").strip()
+    ]
+    dialogue_ex = [ex for ex in valid_examples if ex["jp"].startswith(("「", "『"))]
+    non_dialogue_ex = [ex for ex in valid_examples if ex not in dialogue_ex]
+    if dialogue_ex and non_dialogue_ex:
+        clean_few_shot = [*non_dialogue_ex[:2], dialogue_ex[0]]
+    else:
+        clean_few_shot = valid_examples[:3]
     batch_jp_blob = "\n".join([*context_before_jp, *(p.text for p in batch_paras), *context_after_jp])
     glossary_text = state.format_glossary_for_prompt(
         filter_text=batch_jp_blob,
@@ -925,7 +937,7 @@ def get_next_batch(
             "preset_id": preset_id,
             "preset_name": preset_name,
             "principles": voice_guide,
-            "few_shot_examples": few_shot_examples,
+            "few_shot_examples": clean_few_shot,
         },
         "expected_output_schema": {
             "type": "object",

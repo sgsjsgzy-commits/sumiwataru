@@ -141,16 +141,18 @@ class TestP1AttentionAndPromptFocus(unittest.TestCase):
         # lucid_grace no longer contains jarring isekai battle example.
         self.assertFalse(any("風壁" in ex["jp"] for ex in STYLE_PRESETS["lucid_grace"]["few_shot_examples"]))
 
-        # Fused prompt renders at most 3 lean examples with only 1 contrastive 避坑 block.
+        # Fused & polish prompts render at most 3 lean positive examples (no negative 避坑 priming by default).
         _, usr_fused = build_fused_translate_prompts([ParagraphItem("P0001", "テスト。", "p")], "", "", [], [], "lucid_grace")
         self.assertEqual(usr_fused.count("活译："), 3)
-        self.assertEqual(usr_fused.count("避坑："), 1)
+        self.assertEqual(usr_fused.count("避坑："), 0)
 
-        # Default chunking (1200 chars) caps dialogue bursts at <= 25 paragraphs per chunk.
-        burst = [ParagraphItem(f"P{i:04d}", f"「一言{i}」", "p") for i in range(1, 61)]
+        # Default chunking (1600 chars) keeps full scene breath while capping dialogue bursts at <= 33 paragraphs.
+        burst = [ParagraphItem(f"P{i:04d}", f"「一言{i}」", "p") for i in range(1, 86)]
         chunks = chunk_paragraphs(burst)
-        self.assertEqual(DEFAULT_CONFIG["pipeline"]["chunk_max_chars"], 1200)
-        self.assertTrue(all(len(c) <= 25 for c in chunks))
+        self.assertEqual(DEFAULT_CONFIG["pipeline"]["chunk_max_chars"], 1600)
+        self.assertEqual(DEFAULT_CONFIG["pipeline"]["context_window_paragraphs"], 5)
+        self.assertEqual(DEFAULT_CONFIG["pipeline"]["lookahead_paragraphs"], 2)
+        self.assertTrue(all(len(c) <= 33 for c in chunks))
         self.assertGreaterEqual(len(chunks), 3)
 
     def test_tiered_glossary_and_focused_critic_window(self) -> None:
@@ -188,6 +190,22 @@ class TestP1AttentionAndPromptFocus(unittest.TestCase):
             self.assertIn("生徒会室->学生会室", tiered)
             self.assertNotIn("傲慢急躁的长篇独白人设", tiered)
             self.assertNotIn("无关地点详情", tiered)
+
+            # Anti-spoiler guard handles missing path prefixes (e.g. "p-012.xhtml" vs "xhtml/p-012.xhtml") fail-closed.
+            state.set_chapter_order(["xhtml/p-002.xhtml", "xhtml/p-012.xhtml"])
+            state.upsert_character(
+                "愛川素直",
+                relationship_stages=[{"from_href": "p-012.xhtml", "note": "最终章秘密揭晓"}],
+                force=True,
+            )
+            ch1_gloss = state.format_glossary_for_prompt(
+                filter_text="素直は笑った。", tiered=True, chapter_href="xhtml/p-002.xhtml"
+            )
+            ch12_gloss = state.format_glossary_for_prompt(
+                filter_text="素直は笑った。", tiered=True, chapter_href="xhtml/p-012.xhtml"
+            )
+            self.assertNotIn("最终章秘密揭晓", ch1_gloss)
+            self.assertIn("最终章秘密揭晓", ch12_gloss)
 
         # Critic focused window only includes reviewed PIDs + radius=2 neighbors (neighbors carry no [PID]).
         paras = [ParagraphItem(f"P{i:04d}", f"段落{i}の原文です。", "p") for i in range(1, 16)]
