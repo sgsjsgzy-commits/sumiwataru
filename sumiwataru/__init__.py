@@ -48,7 +48,7 @@ from .prompts import (
 )
 from .state import WorkState
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 APP_NAME = "澄渡 · Sumiwataru"
 APP_SUBTITLE = "清澄灵气流日语轻小说 EPUB 翻译器"
 

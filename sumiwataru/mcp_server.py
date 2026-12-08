@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 SERVER_NAME = "sumiwataru"
 SERVER_TITLE = "澄渡 · Sumiwataru"
-SERVER_VERSION = "2.1.0"
+SERVER_VERSION = "2.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 
@@ -61,13 +61,13 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 },
                 "chunk_max_chars": {
                     "type": "integer",
-                    "default": 1200,
+                    "default": 1600,
                     "description": "Maximum Japanese characters per translation batch chunk.",
                 },
                 "chunk_max_paragraphs": {
                     "type": "integer",
                     "default": 0,
-                    "description": "Optional max paragraphs per chunk (0 = auto-derived from chunk_max_chars, ~25).",
+                    "description": "Optional max paragraphs per chunk (0 = auto-derived from chunk_max_chars, ~33).",
                 },
             },
             "required": ["input_path"],
@@ -306,7 +306,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             preset=args.get("preset", "lucid_grace"),
             strip_furigana=bool(args.get("strip_furigana", True)),
             bilingual=bool(args.get("bilingual", False)),
-            chunk_max_chars=int(args.get("chunk_max_chars", 1200)),
+            chunk_max_chars=int(args.get("chunk_max_chars", 1600)),
             chunk_max_paragraphs=int(args.get("chunk_max_paragraphs", 0)),
         ),
         "get_book_status": lambda args: agent_workflow.get_workflow_status(

@@ -83,10 +83,18 @@ def _resolve_work_dir(args: argparse.Namespace) -> Path:
 
 
 def _run_gui(argv: list[str]) -> int:
-    from sumiwataru.gui import ensure_qt_dll_path
+    try:
+        from sumiwataru.gui import ensure_qt_dll_path
 
-    ensure_qt_dll_path()
-    from sumiwataru.gui import app as gui_app
+        ensure_qt_dll_path()
+        from sumiwataru.gui import app as gui_app
+    except ImportError as exc:
+        print(
+            f"错误：当前 CLI 运行环境未包含 PyQt6 桌面组件（{exc}）。\n"
+            "请运行桌面版 Sumiwataru.exe，或安装 PyQt6 后再执行 gui 子命令。",
+            file=sys.stderr,
+        )
+        return 1
 
     run_fn = getattr(gui_app, "run_gui", None) or getattr(gui_app, "main")
     sig = inspect.signature(run_fn)
@@ -120,7 +128,7 @@ def _build_agent_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="保留日文假名注音（默认自动剥离 <rt>/<rp>）",
     )
-    p_init.add_argument("--chunk-max-chars", type=int, default=1200, help="单分块最大日文字符数")
+    p_init.add_argument("--chunk-max-chars", type=int, default=1600, help="单分块最大日文字符数")
     p_init.add_argument("--chunk-max-paragraphs", type=int, default=0, help="单分块最大段落数（0 为自动折算）")
 
     # scan-entities
@@ -361,7 +369,7 @@ def _build_translate_parser() -> argparse.ArgumentParser:
         "--chunk-max-chars",
         type=int,
         default=None,
-        help="覆盖单分块最大日文字符数（默认 1200）",
+        help="覆盖单分块最大日文字符数（默认 1600）",
     )
     parser.add_argument("--no-horizontal", action="store_true", help="保留原书排版方向，不强制转为中文横排")
     parser.add_argument("--profile", type=str, default=None, help="指定本地已保存 API 配置档（id 或名称）")

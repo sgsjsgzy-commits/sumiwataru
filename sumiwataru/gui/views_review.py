@@ -883,8 +883,9 @@ class SettingsView(QWidget):
         elif self._active_client == "cli":
             work_arg = str(self._work_dir) if self._work_dir else "work/<书名>"
             text = (
-                "# 无需 API Key，任意订阅智能体直接调用 CLI 子命令：\n"
+                "# 无需 API Key，任意订阅智能体直接调用 CLI 子命令（也可改用 Sumiwataru-CLI.exe）：\n"
                 f'"{py_exe}" translate_epub.py agent init "{book_arg}" --preset lucid_grace\n'
+                f'"{py_exe}" translate_epub.py agent scan-entities --work-dir "{work_arg}"\n'
                 f'"{py_exe}" translate_epub.py agent lookup-lore --work-dir "{work_arg}"\n'
                 f'"{py_exe}" translate_epub.py agent next --work-dir "{work_arg}"\n'
                 f'"{py_exe}" translate_epub.py agent submit --work-dir "{work_arg}" --chapter <href> --translations-file batch_zh.json\n'
@@ -915,12 +916,12 @@ class SettingsView(QWidget):
             "请严格按以下四步推进：\n"
             "1. 调用 `init_book` 初始化书籍与章节分块；\n"
             "2. 先调用 `scan_book_entities` 快速预扫全书候选人物、术语、第一人称视角与非正文页，再调用 `lookup_official_lore` 优先联网检索 Bangumi / Wikipedia / 萌娘百科 的官方中文译名，最后调用 `update_glossary` 一并锁定角色表（含 aliases 常见简称与声纹口吻）、术语表、`style_profile`（全书基调、主视角口吻、人物互称规则、反复意象/双关）与可选 `narrative_skeleton`；\n"
-            "3. 循环调用 `get_next_translation_batch` 逐批获取原文、上下文与正反语感示范，遵循「简·信·达·雅 × 轻小说在场感」完成中文译文并调用 `submit_translation_batch` 提交：\n"
-            "   - 简（轻盈零疙瘩）：承前主语明晰处果断省略，器物五官不用“它/它们”；砍掉日语倒装因果（，是因为……）、解释壳（我是……的/……的状态经历）与“的”字长链；\n"
+            "3. 循环调用 `get_next_translation_batch` 逐批获取原文、上下文与高质感正向语感示范，遵循「清澄灵气流（简·信·达·雅 × 轻小说在场感）」完成中文译文并调用 `submit_translation_batch` 提交：\n"
+            "   - 简（轻盈零疙瘩）：承前主语明晰处果断省略，器物五官不用“它/它们”；自然拆分日语长定语与倒装因果，落笔干脆利落；\n"
             "   - 信（贴耳在场感与零假朋友）：紧贴视角人物呼吸、敬语松紧与改口留白，严防日汉假朋友（お湯≠汤水、床≠睡床、手紙≠手纸、勉強≠勉强、目蓋を開く≠睁开眼皮），日常寒暄依情境活译；\n"
-            "   - 达（流水短句与分镜微动作）：忘掉日语语序拆开长定语，将拟声拟态化成直击感官的小动作，守住文库本单行成段卡点与停顿留白；\n"
-            "   - 雅（少年活人声纹）：遮名可辨角色口吻与对手戏推拉，双拒网文伪文艺套词（一抹/悄然/不由得/眸底/勾起唇角）与老气散文/舞台腔（翕动/那一位/停步犹疑/用……口吻说道/发出……声音）；\n"
-            "   - 双重自检：同时核查回执中的 `qa_issues`（硬缺陷与假朋友误译）与 `style_hints`（翻译腔与文风病灶），命中真问题立即重顺对应 `pid` 并重交覆写；\n"
+            "   - 达（流水短句与分镜微动作）：把拟声拟态化成可触可感的画面与细微动作，守住文库本单行成段卡点与停顿留白；\n"
+            "   - 雅（少年活人声纹）：遮名可辨角色口吻与对手戏推拉，文风清澈克制，远离堆砌网文套词（一抹/眸底/勾起唇角）与死板舞台腔/译制片腔；\n"
+            "   - 双重自检：同时核查回执中的 `qa_issues`（硬缺陷与假朋友误译）与 `style_hints`（翻译腔与文风病灶），只修真病、护住自然文气，命中即重顺对应 `pid` 并重交覆写；\n"
             "4. 全部章节完成后调用 `pack_translated_book` 导出横排中文 EPUB/TXT 与 qa_report.md。\n"
         )
 

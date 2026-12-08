@@ -1,6 +1,6 @@
 # 澄渡 · Sumiwataru
 
-**清澄灵气流日语轻小说 EPUB 翻译器 · `v2.1.0`**  
+**清澄灵气流日语轻小说 EPUB 翻译器 · `v2.2.0`**  
 *High-Speed, High-Literary-Quality Japanese Light Novel Whole-Book AI Translation Workbench (EPUB & TXT)* · [更新日志 (CHANGELOG)](CHANGELOG.md)
 
 **澄渡 · Sumiwataru**（仓库名 `sumiwataru`）是一款面向日语轻小说整本翻译的开源工作台，兼顾**工业级并发吞吐**与**清澈灵动的中文文学语感**。针对不同使用习惯，项目原生提供**双版本使用形态**：
@@ -29,7 +29,7 @@
 
 章末交接需要等待前一章完成。对可独立阅读的章节，可关闭 `pipeline.enable_chapter_summary` 以启用章间并发。每章内部按原文顺序翻译。模型漏回段落或返回空值时，程序只补请求有问题的段落。校对过的段落和有效的阶段译文会保存在断点里。
 
-| 同输入离线回归 | v1.0.1 | v2.1.0 |
+| 同输入离线回归 | v1.0.1 | v2.2.0 |
 | --- | ---: | ---: |
 | 首次模型响应中故意漏回或损坏的 100 段，经流程恢复为参考译文 | 0/100 | 100/100 |
 | 检出的样文问题（误用锁定译名、时长误译、对白漏引号、引号颠倒、抹平改口、把推测写成断言） | 0/6 | 6/6 |
@@ -46,10 +46,10 @@
 1. **Phase 1 全书并发建档（文体圣经 + 角色别名声纹）+ 官方设定先锁后译**
    - 流水线首先使用 `ThreadPoolExecutor` 并发扫描各章节（按 `14,000` 字符重叠滑动窗口抽取），在提炼角色档案（译名、常见简称 `aliases`、性别、自称、说话口吻）与疑难词条的同时，同步沉淀**全书文体定调档案（`style_profile`：题材空气感、主视角独白温度、对白节奏、人物互称规则、反复意象与双关）**；词表筛选自动支持简称与日语姓名切分匹配，避免简称段落丢失角色声纹。
    - 随后由 `LoreSearcher` 并发查询 **Bangumi（轻小说 + 动画角色兜底）/ Wikipedia（`ja -> zh` + `variant=zh-cn` 自动转简体 + 18,000 字空格容忍扫描）/ 萌娘百科 / 搜索引擎** 并缓存至 `lore_cache.json`，结合无 LLM 置信度护栏过滤噪音，在正文开译前锁定官方定译。
-2. **双限场景分块 + 正反对比精译 + 假朋友硬检与精准门控终审（Quality-Gated Critic）**
-   - 分块采用**字符上限（默认 `1600`）+ 段落上限（自动折算 ~35 段/块）+ 场景/对话边界切分**，配合 8 段日汉双语滚动上下文，彻底避免对话密集章单批塞入 60–85 段导致模型注意力稀释。
-   - 默认 `turbo` 模式直接调用高质量 `polish` 模型（而非低配 `draft` 模型），通过去冗余的 `build_fused_translate_prompts` 与四大预设内置的**「日文 / 避坑死译 / 活译质感」正反对比示范**直出轻小说母语级译文。
-   - 译后立即经过零成本确定性硬质检 `check_paragraph_qa`（含假名边界保护防止 `アキ` 误撞 `アキレス腱`、纯汉字短题免误报、以及 `お湯→汤水` / `床→睡床` / `手紙→手纸` 等**日汉假朋友硬检**）与文风诊断 `collect_style_hints`（精准识别日式因果倒装 `，是因为……`、`我是……的`、`睁开眼皮`、`不知为何`、密集“的”字链、器物“它们”、死板舞台腔与老气书面词等病灶），自动触发 Critic 按自然轻小说语序重顺，并通过不劣化门控守住底线。
+2. **双限场景分块 + 正向清澄精译 + 假朋友硬检与精准门控终审（Quality-Gated Critic）**
+   - 分块采用**字符上限（默认 `1600`）+ 段落上限（自动折算 ~33 段/块）+ 场景/对话边界切分**，配合 5 段日汉双语滚动上下文与 2 段只读后文预览，既保住完整场景呼吸感，又避免对话密集章后半段注意力衰减。
+   - 默认 `turbo` 模式直接调用高质量 `polish` 模型（而非低配 `draft` 模型），通过轻量正向的 `build_fused_translate_prompts` 与四大预设内置的高质感正向语感示范直出清透灵动的中文轻小说译文。
+   - 译后立即经过零成本确定性硬质检 `check_paragraph_qa`（含假名边界保护防止 `アキ` 误撞 `アキレス腱`、纯汉字短题免误报、以及 `お湯→汤水` / `床→睡床` / `手紙→手纸` 等**日汉假朋友硬检**）与文风诊断 `collect_style_hints`（精准识别日式因果倒装 `，是因为……`、`我是……的`、`睁开眼皮`、密集“的”字链、器物“它们”、死板舞台腔与老气书面词等病灶，并保护正常中文文学表达零误伤），自动触发 Critic 按“只修真病、护住文气”原则微调，并通过不劣化门控守住底线。
 3. **三模式按需切换**
    | 模式 | 翻译阶段 | Critic 终审策略 | 适用场景 |
    | --- | --- | --- | --- |
@@ -67,7 +67,7 @@
 
 | 预设 ID | 名称 | 核心风格 |
 | --- | --- | --- |
-| `lucid_grace`（默认） | **清澄灵气流（简信达雅 · 青春透明感）** | 融合简·信·达·雅与轻小说灵魂五感：贴身脑内碎碎念（自由间接引语）、遮名可辨的角色声纹与对手戏推拉空气感、拟声拟态分镜微动作、文库本单行卡点与翻页钩子，双拒伪文艺套词与老气散文/死板舞台腔 |
+| `lucid_grace`（默认） | **清澄灵气流（清透灵动 · 呼吸留白）** | 以极简正向文学心法立骨，融合简·信·达·雅与轻小说呼吸感：落笔见画面光影与微动作、承前省主语、对白听声辨人、单行留白自然克制，清澈透亮而零翻译疙瘩 |
 | `crisp_modern` | **清爽现代流（轻快白话 · 鲜活日常感）** | 零冗余介词、短句推进、鲜活年轻的日常口语，严守事实细节、吐槽节奏与青春轻快呼吸 |
 | `literary_cinematic` | **文学电影感（分镜留白 · 清冷余韵）** | 强化景别视线切换与声光触感微动作，长短句错落卡点、克制留白，严禁伪文艺煽情与舞台腔 |
 | `snappy_banter` | **轻快吐槽流（漫才接梗 · 反差糖刀）** | 装傻与吐槽语序脆爽落点、青春尾音分寸不油腻，守住单行反差卡点，正经糖刀桥段稳准收束 |
@@ -85,7 +85,7 @@
 ├── config.yaml                          # 默认流水线、排版、检索、标点与文风配置
 ├── requirements.txt                     # 精简核心依赖 (PyQt6 / lxml / PyYAML / requests / filelock)
 ├── pyproject.toml                       # 包配置与控制台/GUI 入口脚本定义 (sumiwataru-mcp / sumiwataru-gui)
-├── CHANGELOG.md                         # 版本演进与更新日志 (v2.1.0 / v1.0.1 / v1.0.0)
+├── CHANGELOG.md                         # 版本演进与更新日志 (v2.2.0 / v2.1.0 / v1.0.1 / v1.0.0)
 ├── .env.example                         # 个人 API 与分层配模环境变量模板
 ├── sumiwataru/
 │   ├── __init__.py                      # 包导出与版本信息 (APP_NAME / APP_SUBTITLE)
@@ -105,9 +105,10 @@
 ├── .agents/skills/sumiwataru-translate/SKILL.md  # Antigravity / Codex 自动发现技能
 ├── docs/AGENT_WORKFLOW.md               # Claude Code / Codex / Antigravity / Cursor MCP 接入指南
 ├── packaging/
-│   ├── sumiwataru.spec                  # PyInstaller --onefile --windowed 精简打包配置
-│   └── build_exe.ps1                    # Windows 一键构建 dist/Sumiwataru.exe 脚本
-└── .github/workflows/build-windows-exe.yml       # GitHub Actions 自动构建并发布 Sumiwataru.exe
+│   ├── sumiwataru.spec                  # PyInstaller 桌面端 Sumiwataru.exe (--onefile --windowed) 打包配置
+│   ├── sumiwataru_cli.spec              # PyInstaller 命令行端 Sumiwataru-CLI.exe (--onefile --console) 打包配置
+│   └── build_exe.ps1                    # Windows 一键构建 dist/Sumiwataru.exe 与 dist/Sumiwataru-CLI.exe 脚本
+└── .github/workflows/build-windows-exe.yml       # GitHub Actions 自动构建并发布 GUI + CLI 双端 EXE
 ```
 
 ---
@@ -116,11 +117,13 @@
 
 ### 方式一：下载 GitHub Actions 构建的 Windows EXE / 源码运行桌面 GUI（个人 API 版）
 
-1. **直接下载运行 `Sumiwataru.exe`（推荐 Windows 用户）**
-   - **Releases 正式版下载**：前往 [sgsjsgzy-commits/sumiwataru Releases](https://github.com/sgsjsgzy-commits/sumiwataru/releases) 下载最新打包的 **`Sumiwataru.exe`**，双击即可运行，在「API 与模型配置」页面选择服务商预设并填入您的 API Key。
+1. **直接下载运行 `Sumiwataru.exe` 与 `Sumiwataru-CLI.exe`（推荐 Windows 用户）**
+   - **Releases 正式版下载**：前往 [sgsjsgzy-commits/sumiwataru Releases](https://github.com/sgsjsgzy-commits/sumiwataru/releases) 下载最新正式版打包产物：
+     - **`Sumiwataru.exe`**：桌面图形工作台，双击即可运行，在「API 与模型配置」页面选择服务商预设并填入您的 API Key。
+     - **`Sumiwataru-CLI.exe`**：免 Python 环境的独立命令行/智能体/MCP 可执行文件（支持直译、`-V`、`agent`、`mcp` 子命令）。
    - **Actions 最新构建产物下载 / 手动触发**：
      - 仓库已内置 [`.github/workflows/build-windows-exe.yml`](.github/workflows/build-windows-exe.yml)。
-     - 打开 GitHub 仓库的 **Actions → Build Windows EXE**：每次推送 `v*` 标签（如 `git tag v2.1.0 && git push origin v2.1.0`）会自动验证全部单元测试、构建 `Sumiwataru.exe` 并自动附加到 Release；也可在 Actions 页面点击 **Run workflow** 手动触发构建并下载 `Sumiwataru-Windows-x64` 产物压缩包。
+     - 打开 GitHub 仓库的 **Actions → Build Windows EXE**：每次推送 `v*` 标签（如 `git tag v2.2.0 && git push origin v2.2.0`）会自动验证全部单元测试、同时构建 `Sumiwataru.exe` 与 `Sumiwataru-CLI.exe` 并自动附加到 Release；也可在 Actions 页面点击 **Run workflow** 手动触发构建并下载 `Sumiwataru-Windows-x64` 产物压缩包。
 2. **源码运行桌面客户端**
    ```bash
    git clone https://github.com/sgsjsgzy-commits/sumiwataru.git
@@ -135,11 +138,12 @@
    # 或使用统一入口：
    python translate_epub.py gui
    ```
-3. **本地自行构建单文件 `Sumiwataru.exe`**
+3. **本地自行构建单文件 `Sumiwataru.exe` 与 `Sumiwataru-CLI.exe`**
    ```powershell
    pip install pyinstaller
    powershell -ExecutionPolicy Bypass -File packaging/build_exe.ps1
-   # 输出产物：dist/Sumiwataru.exe
+   # 输出产物：dist/Sumiwataru.exe（桌面端）与 dist/Sumiwataru-CLI.exe（命令行/Agent/MCP 端）
+   # 如需单独构建其一，可传 -Target Gui 或 -Target Cli
    ```
 
 ---
@@ -176,9 +180,9 @@ python translate_epub.py novel.txt -o novel_zh.txt --preset snappy_banter --no-w
 - `--no-web-search`：禁用联网官方设定检索
 - `--no-horizontal`：保留原 EPUB 排版方向，不强制转中文横排
 - `--critic-mode {targeted,all,off}` / `--no-polish` / `--no-critic`：控制润色与终审策略
-- `--no-chapter-summary` / `--chunk-max-chars N`：关闭跨章摘要以启用多章高并发加速，或覆盖单分块最大字符数（默认 `1600`）
+- `--no-chapter-summary` / `--parallel-chapters` / `--chunk-max-chars N`：关闭跨章摘要或启用多章并行连贯模式（携带 Phase 1.5 全书叙事骨架），或覆盖单分块最大字符数（默认 `1600`）
 - `--profile` / `--api-key` / `--base-url` / `--protocol {openai,anthropic}` / `--model` / `--proxy` / `--rps`：灵活覆盖 API 配置
-- `-V` / `--version`：打印当前版本号（如 `澄渡 · Sumiwataru v2.1.0`）
+- `-V` / `--version`：打印当前版本号（如 `澄渡 · Sumiwataru v2.2.0`）
 
 ---
 
@@ -205,7 +209,7 @@ python translate_epub.py novel.txt -o novel_zh.txt --preset snappy_banter --no-w
 
 ## 配置与输出产物说明 (Configuration & Outputs)
 
-- **配置文件 `config.yaml`**：控制 `pipeline`（模式、并发、双限分块 `chunk_max_chars: 1600` / `chunk_max_paragraphs`、上下文窗 `context_window_paragraphs: 8`、各阶段温度）、`epub`（`strip_furigana`、`force_horizontal`、`bilingual`、`target_lang`）、`search`（联网数据源 `bangumi`/`wikipedia`/`moegirl`/`bing`/`ddg`、超时与代理）、`punctuation`（直角引号转弯引号、心理独白括号、破折号/省略号规整）与 `style` 正反对比预设。
+- **配置文件 `config.yaml`**：控制 `pipeline`（模式、并发、双限分块 `chunk_max_chars: 1600` / `chunk_max_paragraphs`、上下文窗 `context_window_paragraphs: 5`、后文预览 `lookahead_paragraphs: 2`、各阶段温度）、`epub`（`strip_furigana`、`force_horizontal`、`bilingual`、`target_lang`）、`search`（联网数据源 `bangumi`/`wikipedia`/`moegirl`/`bing`/`ddg`、超时与代理）、`punctuation`（直角引号转弯引号、心理独白括号、破折号/省略号规整）与 `style` 文风预设。
 - **API 档案与环境变量**：
   - 环境变量模板见 [`.env.example`](.env.example)，使用纯标准库解析 `.env`，无需强制安装 `python-dotenv`。
   - GUI 保存的多组 API 档案默认存放于当前目录 `./profiles.json`（若存在）或 `~/.sumiwataru/profiles.json`，亦可通过 `SUMIWATARU_PROFILES_PATH` 自定义路径。

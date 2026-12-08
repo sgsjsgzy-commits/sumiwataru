@@ -130,6 +130,7 @@ class TestDocsAndPackaging(unittest.TestCase):
 
     def test_packaging_spec_pyproject_ci_env_and_gitignore(self) -> None:
         spec_path = REPO_ROOT / "packaging" / "sumiwataru.spec"
+        cli_spec_path = REPO_ROOT / "packaging" / "sumiwataru_cli.spec"
         ps1_path = REPO_ROOT / "packaging" / "build_exe.ps1"
         gh_path = REPO_ROOT / ".github" / "workflows" / "build-windows-exe.yml"
         pyproj_path = REPO_ROOT / "pyproject.toml"
@@ -143,7 +144,7 @@ class TestDocsAndPackaging(unittest.TestCase):
         self.assertFalse((REPO_ROOT / "packaging" / "shioriflow.spec").exists())
         self.assertFalse((REPO_ROOT / "shioriflow").exists())
 
-        for p in (spec_path, ps1_path, gh_path, pyproj_path, req_path, env_ex_path, gi_path, ga_path, lic_path, changelog_path):
+        for p in (spec_path, cli_spec_path, ps1_path, gh_path, pyproj_path, req_path, env_ex_path, gi_path, ga_path, lic_path, changelog_path):
             self.assertTrue(p.is_file(), f"Missing packaging/project file: {p}")
 
         changelog_text = changelog_path.read_text(encoding="utf-8")
@@ -171,6 +172,15 @@ class TestDocsAndPackaging(unittest.TestCase):
         for excluded in ("PyQt6.QtWebEngine", "matplotlib", "torch", "numpy", "pandas", "tkinter"):
             self.assertIn(excluded, spec_text)
 
+        cli_spec_text = cli_spec_path.read_text(encoding="utf-8")
+        ast.parse(cli_spec_text)
+        self.assertIn('name="Sumiwataru-CLI"', cli_spec_text)
+        self.assertIn("translate_epub.py", cli_spec_text)
+        self.assertIn("console=True", cli_spec_text)
+        self.assertIn("config.yaml", cli_spec_text)
+        self.assertIn("filelock", cli_spec_text)
+        self.assertIn('"PyQt6"', cli_spec_text)
+
         pyproj = tomllib.loads(pyproj_path.read_text(encoding="utf-8"))
         self.assertEqual(pyproj["project"]["name"], "sumiwataru")
         self.assertEqual(pyproj["project"]["version"], sumiwataru.__version__)
@@ -184,6 +194,7 @@ class TestDocsAndPackaging(unittest.TestCase):
         self.assertIsInstance(gh_yaml, dict)
         self.assertIn("jobs", gh_yaml)
         self.assertIn("Sumiwataru.exe", gh_text)
+        self.assertIn("Sumiwataru-CLI.exe", gh_text)
         self.assertIn("Sumiwataru-Windows-x64", gh_text)
 
         req_text = req_path.read_text(encoding="utf-8")
@@ -207,7 +218,9 @@ class TestDocsAndPackaging(unittest.TestCase):
 
         ps1_text = ps1_path.read_text(encoding="utf-8")
         self.assertIn("sumiwataru.spec", ps1_text)
+        self.assertIn("sumiwataru_cli.spec", ps1_text)
         self.assertIn("Sumiwataru.exe", ps1_text)
+        self.assertIn("Sumiwataru-CLI.exe", ps1_text)
         self.assertGreaterEqual(len(PROVIDER_PRESETS), 13)
 
 

@@ -1,19 +1,23 @@
 <#
 .SYNOPSIS
-    Build standalone Windows executable dist\Sumiwataru.exe using PyInstaller.
+    Build standalone Windows executables dist\Sumiwataru.exe (GUI) and dist\Sumiwataru-CLI.exe (CLI) using PyInstaller.
 .DESCRIPTION
-    Uses packaging\sumiwataru.spec (--onefile --windowed) to produce dist\Sumiwataru.exe.
+    Uses packaging\sumiwataru.spec (--onefile --windowed) and packaging\sumiwataru_cli.spec (--onefile --console)
+    to produce dist\Sumiwataru.exe and dist\Sumiwataru-CLI.exe.
 #>
 [CmdletBinding()]
 param(
     [string]$PythonExe = "",
+    [ValidateSet("All", "Gui", "Cli")]
+    [string]$Target = "All",
     [switch]$Clean
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$SpecFile = Join-Path $PSScriptRoot "sumiwataru.spec"
+$GuiSpecFile = Join-Path $PSScriptRoot "sumiwataru.spec"
+$CliSpecFile = Join-Path $PSScriptRoot "sumiwataru_cli.spec"
 $DistDir = Join-Path $RepoRoot "dist"
 $BuildDir = Join-Path $RepoRoot "build\pyinstaller"
 
@@ -38,46 +42,61 @@ if (Test-Path $InitFile) {
 }
 
 Write-Host "[Sumiwataru] Version   : v$AppVersion"
+Write-Host "[Sumiwataru] Target    : $Target"
 Write-Host "[Sumiwataru] Repo root : $RepoRoot"
 Write-Host "[Sumiwataru] Python    : $PythonExe"
-Write-Host "[Sumiwataru] Spec file : $SpecFile"
-
-if (-not (Test-Path $SpecFile)) {
-    throw "Spec file not found: $SpecFile"
-}
 
 & $PythonExe -m PyInstaller --version | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller is not installed for '$PythonExe'. Install it first (e.g. pip install pyinstaller)."
 }
 
+$Targets = @()
+if ($Target -eq "All" -or $Target -eq "Gui") {
+    $Targets += @{ Name = "GUI"; Spec = $GuiSpecFile; Exe = "Sumiwataru.exe"; WorkSub = "gui" }
+}
+if ($Target -eq "All" -or $Target -eq "Cli") {
+    $Targets += @{ Name = "CLI"; Spec = $CliSpecFile; Exe = "Sumiwataru-CLI.exe"; WorkSub = "cli" }
+}
+
+foreach ($T in $Targets) {
+    if (-not (Test-Path $T.Spec)) {
+        throw "Spec file not found: $($T.Spec)"
+    }
+}
+
 if ($Clean) {
     if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
-    $ExeCandidate = Join-Path $DistDir "Sumiwataru.exe"
-    if (Test-Path $ExeCandidate) { Remove-Item -Force $ExeCandidate }
+    foreach ($T in $Targets) {
+        $ExeCandidate = Join-Path $DistDir $T.Exe
+        if (Test-Path $ExeCandidate) { Remove-Item -Force $ExeCandidate }
+    }
 }
 
 Push-Location $RepoRoot
 try {
-    & $PythonExe -m PyInstaller `
-        --noconfirm `
-        --clean `
-        --distpath $DistDir `
-        --workpath $BuildDir `
-        $SpecFile
+    foreach ($T in $Targets) {
+        $WorkPath = Join-Path $BuildDir $T.WorkSub
+        Write-Host "[Sumiwataru] Building $($T.Name) ($($T.Exe)) via $($T.Spec)"
+        & $PythonExe -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --distpath $DistDir `
+            --workpath $WorkPath `
+            $T.Spec
 
-    if ($LASTEXITCODE -ne 0) {
-        throw "PyInstaller build failed with exit code $LASTEXITCODE"
+        if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller build failed for $($T.Exe) with exit code $LASTEXITCODE"
+        }
+
+        $OutputExe = Join-Path $DistDir $T.Exe
+        if (-not (Test-Path $OutputExe)) {
+            throw "Expected output executable not found: $OutputExe"
+        }
+        $SizeMB = [Math]::Round((Get-Item $OutputExe).Length / 1MB, 2)
+        Write-Host "[Sumiwataru] Build succeeded: $OutputExe ($SizeMB MB)"
     }
 }
 finally {
     Pop-Location
 }
-
-$OutputExe = Join-Path $DistDir "Sumiwataru.exe"
-if (-not (Test-Path $OutputExe)) {
-    throw "Expected output executable not found: $OutputExe"
-}
-
-$SizeMB = [Math]::Round((Get-Item $OutputExe).Length / 1MB, 2)
-Write-Host "[Sumiwataru] Build succeeded: $OutputExe ($SizeMB MB)"

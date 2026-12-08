@@ -23,12 +23,15 @@ jobs:
           python-version: "3.10"
           cache: pip
       - run: python -m pip install ".[dev]"
+      - run: python translate_epub.py --version
+        env:
+          PYTHONUTF8: "1"
       - run: python -m unittest discover -s tests -p "test_*.py" -v
         env:
           PYTHONUTF8: "1"
 
   build-windows:
-    name: Build Sumiwataru.exe (Windows x64)
+    name: Build Sumiwataru GUI & CLI EXEs (Windows x64)
     runs-on: windows-latest
 
     steps:
@@ -58,16 +61,37 @@ jobs:
             python -m py_compile gui_main.py translate_epub.py
           }
 
-      - name: Build Sumiwataru.exe via PyInstaller
+      - name: Build Sumiwataru.exe and Sumiwataru-CLI.exe via PyInstaller
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build_exe.ps1 -PythonExe python -Clean
 
-      - name: Upload Sumiwataru.exe artifact
+      - name: Smoke-test built CLI and GUI executables
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+          $ver = (& dist/Sumiwataru-CLI.exe --version 2>&1) -join "`n"
+          Write-Host $ver
+          if ($LASTEXITCODE -ne 0 -or $ver -notmatch "Sumiwataru v") {
+            throw "Sumiwataru-CLI.exe --version check failed: $ver"
+          }
+          & dist/Sumiwataru-CLI.exe agent --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Sumiwataru-CLI.exe agent --help failed"
+          }
+          if (-not (Test-Path "dist/Sumiwataru.exe")) {
+            throw "dist/Sumiwataru.exe not found"
+          }
+
+      - name: Upload Windows EXE artifacts (GUI + CLI)
         uses: actions/upload-artifact@v4
         with:
           name: Sumiwataru-Windows-x64
-          path: dist/Sumiwataru.exe
+          path: |
+            dist/Sumiwataru.exe
+            dist/Sumiwataru-CLI.exe
           if-no-files-found: error
 
   release:
@@ -81,8 +105,10 @@ jobs:
         with:
           name: Sumiwataru-Windows-x64
           path: dist
-      - name: Attach Sumiwataru.exe to GitHub Release
+      - name: Attach Sumiwataru.exe and Sumiwataru-CLI.exe to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Sumiwataru.exe
+          files: |
+            dist/Sumiwataru.exe
+            dist/Sumiwataru-CLI.exe
           generate_release_notes: true

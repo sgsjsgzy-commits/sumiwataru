@@ -2,6 +2,22 @@
 
 本文件记录 **澄渡 · Sumiwataru** 各版本的主要功能演进与质量修复。
 
+## v2.2.0 (2026-12-08) — v2.2（正式版）
+
+### 文学质感全面回归与正向语感引擎升级
+- **清澄灵气流正向提示词重构 (`config.yaml`, `config.py`, `prompts.py`)**：彻底清除此前多处重复的负向禁令叠床架屋与 `避坑：` 死译负向启动（Negative Priming），默认改为精炼正向文学示范（3 组风格互补的高质感示范）；`system_prompt` 精简约 32%（`737 → 498` 字），四大预设（`lucid_grace` / `crisp_modern` / `literary_cinematic` / `snappy_banter`）恢复清澈呼吸感、光影画面与角色活人声纹。
+- **场景分块与注意力配比回调 (`config.yaml`, `epub_io.py`, `state.py`, `agent_workflow.py`)**：默认单块恢复为 `1600` 日文字符（约 33 段上限、单场景最小 `260` 字 / `6` 段），滚动上下文收束至 5 段日汉双语 + 2 段后文预览，离场词表精简为仅已锁定/官方条目且上限 18 条，目标待译正文占比大幅提升，根治过度切碎场景导致的文学断气感。
+- **文风门控零误伤与 Critic 护气策略 (`postprocess.py`, `pipeline.py`, `prompts.py`)**：从硬性文风告警中移除 `唯独 / 径直 / 犹疑 / 颇为 / 甚是 / 方才 / 不知为何 / 几分 / 些许 / 不由得 / 悄然 / 被要求` 等正常中文文学表达，放宽短段“的”字阈值，防止好译文被误送审校；Critic 改为“只修真病、护住文气、点到为止”（`temperature_critic: 0.28`，邻域 `neighbor_radius=3`），且词表强制检查只约束已锁定官方译名与角色名，避免未锁定 AI 猜词反覆覆盖自然文笔。
+- **反剧透机制加固 (`state.py`)**：修复 `_href_visible_at` 在相对路径与文件名（如 `p-012.xhtml` vs `xhtml/p-012.xhtml`）混用时的默认放行漏洞，改为路径归一化匹配且未知章节默认 fail-closed，彻底阻断后章角色关系与伏笔提前泄漏到前章。
+
+### 整本连贯、稳定性与全端同步（含 P0–P2 工程能力）
+- **模型截断与残缺 JSON 弹性恢复 (`llm_client.py`, `pipeline.py`)**：强化截断响应检测、脏 JSON 容错修复与段落级定向补译，增强官方设定联网检索置信度护栏与异常隔离。
+- **场景切换追踪与 Phase 1.5 全书叙事骨架 (`epub_io.py`, `state.py`, `pipeline.py`, `prompts.py`)**：自动识别空行/星号/分隔线场景切换并标记 `scene_break_before`；新增 Phase 1.5 全书词表归并与 `narrative_skeleton` 叙事骨架提炼，支持 `--parallel-chapters` 多章并行连贯模式、非正文页自动过滤以及打包前全书一致性审计。
+- **智能体工具链补全 (`agent_workflow.py`, `mcp_server.py`, `translate_epub.py`, `SKILL.md`)**：新增 `scan_book_entities`（CLI `agent scan-entities`）全书实体预扫工具；`get_next_batch` 同步改为纯正向示范输出；三大 `SKILL.md` 与 `docs/AGENT_WORKFLOW.md` 全面对齐。
+- **双端可执行产物同步发布 (`packaging/`, `.github/workflows/build-windows-exe.yml`)**：除桌面图形版 **`Sumiwataru.exe`** 外，新增独立控制台可执行文件 **`Sumiwataru-CLI.exe`**（内置直译、Agent 工作流与 Stdio MCP 服务，剔除 PyQt6 体积更轻），GitHub Release 一键发布 CLI 与 GUI 双端正式版。
+
+---
+
 ## v2.1.0 (2026-12-08)
 
 ### 轻小说翻译质感全面升级
